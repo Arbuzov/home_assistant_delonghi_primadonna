@@ -31,7 +31,7 @@ jobs:
         run: pip install -r requirements_dev.txt
 
       - name: Flake8 lint
-        uses: TrueBrain/actions-flake8@36ab8db923b9a63cfd4b87840ca2f94c117bb50e # v2
+        uses: TrueBrain/actions-flake8@bc2ed87460fc8966420f2a5c7d68e5a43f7c18fc # v2
         with:
           path: custom_components
 
