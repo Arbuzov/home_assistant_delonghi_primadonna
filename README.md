@@ -12,7 +12,7 @@
 [![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Arbuzov&repository=home_assistant_delonghi_primadonna&category=integration)
 
 
-[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=home_assistant_delonghi_primadonna)
+[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=delonghi_primadonna)
 
 ![Company logo](https://brands.home-assistant.io/delonghi_primadonna/logo.png)
 
@@ -52,14 +52,12 @@ Copy all files from this repository in custom_components/delonghi_primadonna to 
 
 ## Configuration
 
-* Find the device MAC address using BLE scanner or smartphone
-* Open the integration page
-* Click add integration
-* Enter "Delonghi"
-* Select "Delonghi Primadonna" integration
-* Enter the name and the MAC address
-* To change these settings later open the integration options and update the
-  values
+1. In Home Assistant, go to **Settings → Devices & services → Add integration**
+   and search for **DeLonghi BLE**, or use the setup button above.
+2. Enter a name for the machine, its Bluetooth MAC address, and its model.
+   If several models share a name, use the product code shown in the list
+   to select the matching one.
+3. To update the settings later, open the options for the integration entry.
 
 ![Charts](./images/v1.17.18_image_1.jpg)
 ![Charts](./images/v1.17.18_image_2.jpg)
