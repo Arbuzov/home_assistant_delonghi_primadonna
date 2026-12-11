@@ -25,9 +25,9 @@ from homeassistant.core import HomeAssistant
 from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     BASE_COMMAND, BEVERAGE_NONE, BYTES_AUTOPOWEROFF_COMMAND,
                     BYTES_LOAD_PROFILES, BYTES_LOAD_SWITCHES, BYTES_POWER,
-                    BYTES_POWER_OFF, BYTES_STATISTICS_COMMAND,
-                    BYTES_SWITCH_COMMAND, BYTES_TIME_COMMAND,
-                    BYTES_WATER_HARDNESS_COMMAND,
+                    BYTES_POWER_OFF, BYTES_POWER_ON_XOR,
+                    BYTES_STATISTICS_COMMAND, BYTES_SWITCH_COMMAND,
+                    BYTES_TIME_COMMAND, BYTES_WATER_HARDNESS_COMMAND,
                     BYTES_WATER_TEMPERATURE_COMMAND, CHECKSUM_CRC16,
                     CHECKSUM_XOR, COFFE_OFF, COFFE_ON,
                     COFFEE_GROUNDS_CONTAINER_CLEAN,
@@ -38,11 +38,13 @@ from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     DEVICE_TURNOFF, DOMAIN, DOPPIO_OFF, DOPPIO_ON,
                     ESPRESSO2_OFF, ESPRESSO2_ON, ESPRESSO_OFF, ESPRESSO_ON,
                     HOTWATER_OFF, HOTWATER_ON, LONG_OFF, LONG_ON,
-                    MACHINE_STATUS, NAME_CHARACTERISTIC, NOZZLE_STATE,
-                    PARAM_SWITCHES, START_COFFEE, STATISTICS_CONTIGUOUS,
-                    STEAM_OFF, STEAM_ON, SWITCH_BIT_CUP_LIGHT,
-                    SWITCH_BIT_ENERGY_SAVE, SWITCH_BIT_SOUNDS, WATER_SHORTAGE,
-                    WATER_TANK_DETACHED, XOR_CHECKSUM_SEED, XOR_STATUS_PROBE)
+                    MACHINE_STATUS, MONITOR_LONG_MIN_LENGTH,
+                    MONITOR_LONG_STATUS_INDEX, NAME_CHARACTERISTIC,
+                    NOZZLE_STATE, PARAM_SWITCHES, START_COFFEE,
+                    STATISTICS_CONTIGUOUS, STEAM_OFF, STEAM_ON,
+                    SWITCH_BIT_CUP_LIGHT, SWITCH_BIT_ENERGY_SAVE,
+                    SWITCH_BIT_SOUNDS, WATER_SHORTAGE, WATER_TANK_DETACHED,
+                    XOR_CHECKSUM_SEED, XOR_STATUS_PROBE)
 from .machine_switch import MachineSwitch, parse_switches
 from .model import get_machine_model
 
@@ -154,7 +156,15 @@ def parse_monitor_data(data: bytes) -> MonitorData | None:
     nozzle_state = -1
     percentage = 0
 
-    if answer_id == 0x75:  # MonitorDataV2
+    if answer_id == 0x75 and len(data) >= MONITOR_LONG_MIN_LENGTH:
+        # 27-byte frame (one-byte checksum machines, issue #189). Only the
+        # state is known: the alarm and switch bytes of the short frame
+        # hold other values here, so they are left out rather than misread
+        # (byte 9 used to show these machines as "descaling").
+        status = data[MONITOR_LONG_STATUS_INDEX]
+        nozzle_state = data[4]
+
+    elif answer_id == 0x75:  # MonitorDataV2
         if len(data) < 14:
             return None
         # Switches: Bytes 5, 6 (Little Endian)
@@ -450,6 +460,8 @@ class DelongiPrimadonna:
         self.active_profile_id: int | None = None
         self.profiles = list(self._profiles.values())
         self._profiles_loaded = False
+        # First profile of the last profile-names request (0xA4)
+        self._profile_request_start = 1
 
         # Build dynamic beverage list from machine recipes
         # name -> {id, coffee_qty, milk_qty}
@@ -1001,8 +1013,9 @@ class DelongiPrimadonna:
                 f"State {monitor_data.status}"
             )
 
-        # Active switches (v2 only; v1 uses different byte offsets)
-        if answer_id == 0x75:
+        # Active switches (v2 only; v1 uses different byte offsets, and the
+        # long frame keeps its switches elsewhere)
+        if answer_id == 0x75 and len(raw_packet) < MONITOR_LONG_MIN_LENGTH:
             self.active_switches = parse_switches(raw_packet)
 
     def _parse_profile_response(
@@ -1020,7 +1033,10 @@ class DelongiPrimadonna:
         NAME_OFFSET = 1
         NAME_HEADER = 4
         idx = NAME_HEADER
-        for profile_index in range(1, self._n_profiles + 1):
+        # The reply does not say which profiles it holds: they start at
+        # the first one the request asked for.
+        first = self._profile_request_start
+        for profile_index in range(first, self._n_profiles + 1):
             if idx + NAME_SIZE > len(b):
                 break
             raw = b[idx:idx + NAME_SIZE]
@@ -1042,6 +1058,7 @@ class DelongiPrimadonna:
 
     async def power_on(self) -> None:
         """Turn the device on."""
+        # send_command swaps in BYTES_POWER_ON_XOR where the machine needs it
         await self.send_command(BYTES_POWER)
 
     async def power_off(self) -> None:
@@ -1164,13 +1181,29 @@ class DelongiPrimadonna:
                 raise
 
         if self.connected and not self._profiles_loaded:
-            command = BYTES_LOAD_PROFILES.copy()
-            command[5] = self._n_profiles
-            await self.send_command(command)
+            await self._load_profile_names()
             # Default to first profile until the user switches
             if self.active_profile_id is None:
                 self.active_profile_id = 1
             self._profiles_loaded = True
+
+    async def _load_profile_names(self) -> None:
+        """Request the profile names (0xA4).
+
+        One request covers every profile, except on machines with the
+        one-byte checksum: through an ESPHome proxy part of that 131-byte
+        reply went missing, so ask three profiles at a time, as Coffee
+        Link does on those machines.
+        """
+        step = (
+            3 if self.checksum_mode == CHECKSUM_XOR else self._n_profiles
+        )
+        for first in range(1, self._n_profiles + 1, step):
+            command = BYTES_LOAD_PROFILES.copy()
+            command[4] = first
+            command[5] = min(first + step - 1, self._n_profiles)
+            self._profile_request_start = first
+            await self.send_command(command)
 
     async def set_time(self, dt: datetime) -> None:
         """Set device clock from provided datetime."""
@@ -1246,6 +1279,12 @@ class DelongiPrimadonna:
                     ):
                         # These machines only answer the contiguous form
                         message_to_send[2] = STATISTICS_CONTIGUOUS
+                    if (
+                        self.checksum_mode == CHECKSUM_XOR
+                        and list(message_to_send) == BYTES_POWER
+                    ):
+                        # These machines ignore AppControl power-on
+                        message_to_send = list(BYTES_POWER_ON_XOR)
                     wire = self._to_wire(message_to_send)
                     _LOGGER.info(
                         'Send command: %s',

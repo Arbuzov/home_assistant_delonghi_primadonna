@@ -21,8 +21,9 @@ sys.path.append(
 )
 
 from delonghi_primadonna.const import (  # noqa: E402
-    BYTES_LOAD_SWITCHES, BYTES_STATISTICS_COMMAND, BYTES_SWITCH_COMMAND,
-    CHECKSUM_CRC16, CHECKSUM_XOR, DEBUG, XOR_STATUS_PROBE)
+    BYTES_LOAD_SWITCHES, BYTES_POWER, BYTES_STATISTICS_COMMAND,
+    BYTES_SWITCH_COMMAND, CHECKSUM_CRC16, CHECKSUM_XOR, DEBUG, MACHINE_STATUS,
+    XOR_STATUS_PROBE)
 from delonghi_primadonna.device import (  # noqa: E402
     DelongiPrimadonna, has_valid_xor_checksum, to_crc16_frame, to_xor_frame)
 
@@ -223,3 +224,118 @@ async def test_crc16_machines_are_unchanged(monkeypatch):
 
     # The frame the integration has always sent (issue #189 log)
     assert client.writes == [unhexlify("0d08a20f00640a2397")]
+
+
+# Replies to the two halves of the profile names request, from Home
+# Assistant's log through an ESPHome proxy (slots 3-6 are unused)
+PROFILES_1_3 = bytes.fromhex(
+    "d044a4f0004a0052000000000000000000000000000000"
+    "0004004b00520000000000000000000000000000000009"
+    "000000000000000000000000000000000000000003e032"
+)
+PROFILES_4_6 = bytes.fromhex(
+    "d044a4f000000000000000000000000000000000000000"
+    "0007000000000000000000000000000000000000000008"
+    "00000000000000000000000000000000000000000974a5"
+)
+
+
+async def test_profile_names_are_requested_three_at_a_time(monkeypatch):
+    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+    device.checksum_mode = CHECKSUM_XOR
+    device._n_profiles = 6
+
+    await device._load_profile_names()
+
+    assert client.writes == [
+        unhexlify("0d06a4f0010308"),
+        unhexlify("0d06a4f0040608"),
+    ]
+
+
+async def test_crc16_machines_ask_for_all_profiles_at_once(monkeypatch):
+    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+    device._n_profiles = 6
+
+    await device._load_profile_names()
+
+    assert len(client.writes) == 1
+    assert client.writes[0][:6] == unhexlify("0d07a4f00106")
+
+
+async def test_second_half_of_profile_names_lands_in_slots_4_to_6():
+    device = make_device()
+    device._n_profiles = 6
+
+    device._profile_request_start = 1
+    assert device._parse_profile_response(list(PROFILES_1_3)) == {
+        1: "JR", 2: "KR"}
+
+    named = bytearray(PROFILES_4_6)
+    named[4:8] = "AB".encode("utf-16-be")
+    device._profile_request_start = 4
+    assert device._parse_profile_response(list(named)) == {4: "AB"}
+
+
+# Coffee Link turning the machine on (one-byte checksum), and the status
+# frames the machine sent: standby, turning on and ready
+APP_POWER_ON = bytes.fromhex("0d0b820f28010000000000f7")
+STATUS_STANDBY = bytes.fromhex(
+    "d0 1a 75 0f 00 00 00 00 00 00 00 00 00 00 00 00 45 00 00 00 02 7d 5e"
+    " 00 00 00 81")
+STATUS_TURNING_ON = bytes.fromhex(
+    "d0 1a 75 0f 00 00 00 00 00 04 00 00 00 24 00 00 00 00 00 01 02 7e 61"
+    " 00 00 00 d9")
+STATUS_READY = bytes.fromhex(
+    "d0 1a 75 0f 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 07 00 78 35"
+    " 00 00 00 ab")
+
+
+async def test_power_on_uses_the_apps_command(monkeypatch):
+    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+    device.checksum_mode = CHECKSUM_XOR
+
+    await device.power_on()
+
+    assert client.writes == [APP_POWER_ON]
+
+
+async def test_crc16_machines_keep_appcontrol_power_on(monkeypatch):
+    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+
+    await device.power_on()
+
+    assert client.writes[0][:6] == bytes(BYTES_POWER[:6])
+
+
+async def test_long_status_frame_reads_the_state_from_byte_19():
+    for frame, status, is_on in (
+        (STATUS_STANDBY, 0, False),
+        (STATUS_TURNING_ON, 1, True),
+        (STATUS_READY, 7, True),
+    ):
+        assert has_valid_xor_checksum(frame), frame.hex()
+        device = make_device()
+        await feed(device, [frame])
+        assert device.switches.is_on is is_on
+        assert device.service == 0
+        assert device.is_dispensing is False
+        assert device.status != "descaling"
+        if status == 7:
+            assert device.status == MACHINE_STATUS[7]

@@ -129,6 +129,7 @@ Command bytes
 COMMAND_NAMES = {
     0x75: 'status poll',
     0x83: 'beverage',
+    0x82: 'power on',
     0x84: 'power',
     0x90: 'write setting',
     0x95: 'read setting',
@@ -238,6 +239,22 @@ BYTES_STATISTICS_COMMAND = [
 # consecutive parameters instead of [ID, value] pairs. These machines do
 # not answer 0xA2 at all (PrimaDonna ELITE 650.55.MS, issue #189).
 STATISTICS_CONTIGUOUS = 0xA1
+
+# Coffee Link wakes these machines with 0x82 instead of AppControl
+# (0x84), which they ignore. Captured from the app on a PrimaDonna ELITE
+# 650.55.MS (issue #189); the machine answers with a 0x70 monitor frame
+# and starts warming up a few seconds later.
+BYTES_POWER_ON_XOR = [
+    0x0d, 0x0c, 0x82, 0x0f, 0x28, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+# These machines answer the monitor request (0x75) with a 27-byte frame
+# (length byte 0x1a; 0x1b in the CRC-16 layout) instead of the usual 19.
+# The machine state is at byte 19: 0 in standby, 1 while turning on and
+# 7 when ready, matching MACHINE_STATUS. Byte 9 carries no state here.
+MONITOR_LONG_MIN_LENGTH = 27
+MONITOR_LONG_STATUS_INDEX = 19
 
 # Frame checksums. Most machines end every frame with a CRC-16 (two
 # bytes); some, such as the PrimaDonna ELITE 650.55.MS in issue #189,
