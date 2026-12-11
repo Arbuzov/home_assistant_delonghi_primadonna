@@ -218,6 +218,9 @@ class RecordingClient:
     async def write_gatt_char(self, _characteristic, message):
         self.writes.append(bytes(message))
 
+    async def read_gatt_char(self, _characteristic):
+        return b"D1234567"
+
 
 async def fake_connect():
     return None
@@ -617,3 +620,21 @@ async def test_clock_waits_for_the_checksum_before_choosing(monkeypatch):
 
     # The settings, not the clock command (0xE2) this machine ignores
     assert [w[2] for w in client.writes] == [0x90, 0x90]
+
+
+async def test_no_profile_names_asked_while_the_machine_is_off(monkeypatch):
+    # The machine ignores 0xA4 when off; each poll used to time out
+    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+    device.checksum_mode = CHECKSUM_XOR
+    await feed(device, [STATUS_STANDBY])
+    assert device.machine_state == 0
+    client.writes.clear()
+
+    await device.get_device_name()
+
+    assert not any(w[2] == 0xA4 for w in client.writes)
+    assert device._profiles_loaded is False

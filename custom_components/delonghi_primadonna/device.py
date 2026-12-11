@@ -82,6 +82,8 @@ START_BYTE = 0xD0
 CHECKSUM_PROBE_TIMEOUT = 3
 # While the checksum is unknown, probe again at most this often (seconds)
 CHECKSUM_REPROBE_INTERVAL = 60
+# Monitor frame machine state of a turned off machine
+MACHINE_STATE_OFF = 0
 PROFILE_REPLY_TIMEOUT = 5
 
 
@@ -485,6 +487,8 @@ class DelongiPrimadonna:
         # Set when a profile-names reply arrives (split requests only)
         self._profile_reply: asyncio.Event | None = None
         self._profile_lock = asyncio.Lock()
+        # Machine state from the last monitor frame (0 = turned off)
+        self.machine_state: int | None = None
         # Clock writes are two commands on one-byte checksum machines
         self._clock_lock = asyncio.Lock()
 
@@ -1057,6 +1061,7 @@ class DelongiPrimadonna:
 
         # Alarm bitmask — feeds the Descale binary sensor (bit 2)
         self.service = monitor_data.alarms
+        self.machine_state = monitor_data.status
 
         # Display status: show first active alarm, or machine state
         if monitor_data.alarms > 0:
@@ -1241,6 +1246,13 @@ class DelongiPrimadonna:
                 self.connected = False
                 raise
 
+        if (
+            self.checksum_mode == CHECKSUM_XOR
+            and self.machine_state == MACHINE_STATE_OFF
+        ):
+            # These machines answer no profile names while turned off:
+            # asked every poll, each request timed out with a warning
+            return
         if self.connected and not self._profiles_loaded:
             async with self._profile_lock:
                 if not self._profiles_loaded:
