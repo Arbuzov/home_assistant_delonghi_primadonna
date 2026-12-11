@@ -12,7 +12,7 @@ import time
 import uuid
 from binascii import crc_hqx, hexlify
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import IntFlag
 
 from bleak.exc import BleakDBusError, BleakError
@@ -1245,9 +1245,14 @@ class DelongiPrimadonna:
     async def set_time(self, dt: datetime) -> None:
         """Set device clock from provided datetime."""
         if self.checksum_mode == CHECKSUM_XOR:
-            # The clock is two settings on these machines (issue #189)
-            await self._write_setting(XOR_CLOCK_HOUR_PARAM, dt.hour)
-            await self._write_setting(XOR_CLOCK_MINUTE_PARAM, dt.minute)
+            # The clock is two settings on these machines (issue #189).
+            # They take no seconds, so write the next whole minute as it
+            # starts: written mid-minute, the clock ran up to a minute slow.
+            target = (dt + timedelta(minutes=1)).replace(
+                second=0, microsecond=0)
+            await asyncio.sleep((target - dt).total_seconds())
+            await self._write_setting(XOR_CLOCK_HOUR_PARAM, target.hour)
+            await self._write_setting(XOR_CLOCK_MINUTE_PARAM, target.minute)
             return
         packet = BYTES_TIME_COMMAND.copy()
         packet[4] = dt.hour & 0xFF

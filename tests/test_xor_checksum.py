@@ -413,16 +413,43 @@ async def test_clock_is_set_through_its_two_settings(monkeypatch):
     device._client = client
     device._connect = fake_connect
     device.checksum_mode = CHECKSUM_XOR
+    slept = []
 
-    await device.set_time(datetime(2026, 12, 11, 23, 2))
+    async def fake_sleep(seconds):
+        slept.append(seconds)
 
-    # Hour 0x17 to setting 0x5f, minute 0x02 to 0x60, in the frame layout
-    # Coffee Link writes settings with (0d 0a 90 0f 00 3f 00 00 00 29 db)
+    monkeypatch.setattr("asyncio.sleep", fake_sleep)
+
+    await device.set_time(datetime(2026, 12, 11, 23, 1, 18))
+
+    # No seconds to set: wait for 23:02 to start, then write it. Hour 0x17
+    # to setting 0x5f, minute 0x02 to 0x60, in the frame layout Coffee Link
+    # writes settings with (0d 0a 90 0f 00 3f 00 00 00 29 db)
+    assert slept == [42]
     assert client.writes == [
         bytes.fromhex("0d0a900f005f00000017") + bytes([0x85]),
         bytes.fromhex("0d0a900f006000000002") + bytes([0xAF]),
     ]
     assert all(has_valid_xor_checksum(w) for w in client.writes)
+
+
+async def test_clock_written_at_midnight_rolls_over(monkeypatch):
+    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+    device.checksum_mode = CHECKSUM_XOR
+
+    async def fake_sleep(seconds):
+        pass
+
+    monkeypatch.setattr("asyncio.sleep", fake_sleep)
+
+    await device.set_time(datetime(2026, 12, 11, 23, 59, 30))
+
+    assert [w[5:10] for w in client.writes] == [
+        bytes.fromhex("5f00000000"), bytes.fromhex("6000000000")]
 
 
 # Status while the water tank was emptied, then refilled: removed, put back
