@@ -339,3 +339,29 @@ async def test_long_status_frame_reads_the_state_from_byte_19():
         assert device.status != "descaling"
         if status == 7:
             assert device.status == MACHINE_STATUS[7]
+
+
+async def test_next_profile_request_waits_for_the_reply(monkeypatch):
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+    device.checksum_mode = CHECKSUM_XOR
+    device._n_profiles = 6
+    replies = iter([PROFILES_1_3, PROFILES_4_6])
+
+    async def send(command, retries=3):
+        # The machine answers a moment later, after a status frame
+        client.writes.append(bytes(command))
+        asyncio.get_running_loop().call_later(
+            0.01, lambda frame=next(replies): asyncio.ensure_future(
+                feed(device, [frame])))
+        return True
+
+    device.send_command = send
+    await device._load_profile_names()
+
+    assert len(client.writes) == 2
+    assert device._profiles[1] == "JR"
+    assert device._profiles[2] == "KR"
+    assert "JR" not in (device._profiles.get(4), device._profiles.get(5))

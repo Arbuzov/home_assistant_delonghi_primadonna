@@ -75,6 +75,7 @@ class DeviceNotVisible(BleakError):
 START_BYTE = 0xD0
 # Seconds to wait for a reply to XOR_STATUS_PROBE after connecting.
 CHECKSUM_PROBE_TIMEOUT = 3
+PROFILE_REPLY_TIMEOUT = 5
 
 
 def xor_checksum(data) -> int:
@@ -462,6 +463,8 @@ class DelongiPrimadonna:
         self._profiles_loaded = False
         # First profile of the last profile-names request (0xA4)
         self._profile_request_start = 1
+        # Set when a profile-names reply arrives (split requests only)
+        self._profile_reply: asyncio.Event | None = None
 
         # Build dynamic beverage list from machine recipes
         # name -> {id, coffee_qty, milk_qty}
@@ -914,6 +917,8 @@ class DelongiPrimadonna:
                 _LOGGER.warning("Failed to parse profile response: %s", err)
             if parsed:
                 self._profiles.update(parsed)
+            if self._profile_reply is not None:
+                self._profile_reply.set()
             _LOGGER.debug(
                 "Available profiles: %s",
                 self._profiles
@@ -1203,7 +1208,22 @@ class DelongiPrimadonna:
             command[4] = first
             command[5] = min(first + step - 1, self._n_profiles)
             self._profile_request_start = first
-            await self.send_command(command)
+            if step == self._n_profiles:
+                await self.send_command(command)
+                continue
+            # The reply does not say which profiles it holds, and any
+            # status frame ends send_command's wait: hold the next request
+            # until this one is answered.
+            self._profile_reply = asyncio.Event()
+            try:
+                await self.send_command(command)
+                await asyncio.wait_for(
+                    self._profile_reply.wait(), PROFILE_REPLY_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                _LOGGER.debug('No profile names for %d onwards', first)
+            finally:
+                self._profile_reply = None
 
     async def set_time(self, dt: datetime) -> None:
         """Set device clock from provided datetime."""
