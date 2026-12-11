@@ -132,6 +132,7 @@ COMMAND_NAMES = {
     0x84: 'power',
     0x90: 'write setting',
     0x95: 'read setting',
+    0xA1: 'statistics',
     0xA2: 'statistics',
     0xA4: 'profile names',
     0xA9: 'profile selection',
@@ -232,6 +233,25 @@ BYTES_STATISTICS_COMMAND = [
     0x0d, 0x08, 0xa2, 0x0f, 0x00, 0x64,
     0x0a, 0x00, 0x00
 ]
+# Statistics request answered by machines with the one-byte checksum
+# (see CHECKSUM_XOR): same arguments, but the reply carries the values of
+# consecutive parameters instead of [ID, value] pairs. These machines do
+# not answer 0xA2 at all (PrimaDonna ELITE 650.55.MS, issue #189).
+STATISTICS_CONTIGUOUS = 0xA1
+
+# Frame checksums. Most machines end every frame with a CRC-16 (two
+# bytes); some, such as the PrimaDonna ELITE 650.55.MS in issue #189,
+# end it with one byte: the XOR of every earlier byte, XORed with 0x55.
+# The length byte counts the same way in both (frame length - 1), so a
+# one-byte frame is one byte shorter. Such a machine silently drops a
+# frame with the other checksum. Commands below are written in the
+# CRC-16 layout and converted on the way out; see device.py.
+CHECKSUM_CRC16 = 'crc16'
+CHECKSUM_XOR = 'xor'
+XOR_CHECKSUM_SEED = 0x55
+# Status poll in the one-byte format, sent once after connecting to find
+# out which checksum the machine uses.
+XOR_STATUS_PROBE = [0x0d, 0x04, 0x75, 0x0f, 0x26]
 
 # Commands that load user profiles from the device. They must be
 # executed once after the first successful connection. The CRC

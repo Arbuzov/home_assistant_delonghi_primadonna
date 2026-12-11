@@ -28,7 +28,8 @@ from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     BYTES_POWER_OFF, BYTES_STATISTICS_COMMAND,
                     BYTES_SWITCH_COMMAND, BYTES_TIME_COMMAND,
                     BYTES_WATER_HARDNESS_COMMAND,
-                    BYTES_WATER_TEMPERATURE_COMMAND, COFFE_OFF, COFFE_ON,
+                    BYTES_WATER_TEMPERATURE_COMMAND, CHECKSUM_CRC16,
+                    CHECKSUM_XOR, COFFE_OFF, COFFE_ON,
                     COFFEE_GROUNDS_CONTAINER_CLEAN,
                     COFFEE_GROUNDS_CONTAINER_DETACHED,
                     COFFEE_GROUNDS_CONTAINER_FULL, COMMAND_NAMES,
@@ -38,9 +39,10 @@ from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     ESPRESSO2_OFF, ESPRESSO2_ON, ESPRESSO_OFF, ESPRESSO_ON,
                     HOTWATER_OFF, HOTWATER_ON, LONG_OFF, LONG_ON,
                     MACHINE_STATUS, NAME_CHARACTERISTIC, NOZZLE_STATE,
-                    PARAM_SWITCHES, START_COFFEE, STEAM_OFF, STEAM_ON,
-                    SWITCH_BIT_CUP_LIGHT, SWITCH_BIT_ENERGY_SAVE,
-                    SWITCH_BIT_SOUNDS, WATER_SHORTAGE, WATER_TANK_DETACHED)
+                    PARAM_SWITCHES, START_COFFEE, STATISTICS_CONTIGUOUS,
+                    STEAM_OFF, STEAM_ON, SWITCH_BIT_CUP_LIGHT,
+                    SWITCH_BIT_ENERGY_SAVE, SWITCH_BIT_SOUNDS, WATER_SHORTAGE,
+                    WATER_TANK_DETACHED, XOR_CHECKSUM_SEED, XOR_STATUS_PROBE)
 from .machine_switch import MachineSwitch, parse_switches
 from .model import get_machine_model
 
@@ -69,6 +71,54 @@ class DeviceNotVisible(BleakError):
 
 
 START_BYTE = 0xD0
+# Seconds to wait for a reply to XOR_STATUS_PROBE after connecting.
+CHECKSUM_PROBE_TIMEOUT = 3
+
+
+def xor_checksum(data) -> int:
+    """One-byte checksum: XOR of every byte, XORed with 0x55."""
+    value = XOR_CHECKSUM_SEED
+    for byte in data:
+        value ^= byte
+    return value
+
+
+def has_valid_xor_checksum(packet: bytes) -> bool:
+    """Whether a frame ends with a valid one-byte checksum."""
+    return len(packet) >= 3 and xor_checksum(packet[:-1]) == packet[-1]
+
+
+def sign_crc16(message) -> bytearray:
+    """Return a CRC-16 layout frame with its last two bytes signed."""
+    frame = bytearray(message)
+    crc = crc_hqx(frame[:-2], 0x1D0F)
+    frame[-2:] = crc.to_bytes(2, byteorder='big')
+    return frame
+
+
+def to_xor_frame(message) -> bytearray:
+    """Convert a CRC-16 layout command to the one-byte checksum layout.
+
+    The CRC takes two bytes and the one-byte checksum one, so the frame
+    loses a byte and its length byte goes down by one.
+    """
+    frame = bytearray(message[:-1])
+    frame[1] -= 1
+    frame[-1] = xor_checksum(frame[:-1])
+    return frame
+
+
+def to_crc16_frame(packet: bytes) -> bytes:
+    """Convert a one-byte checksum reply to the CRC-16 layout.
+
+    Everything that reads replies (byte offsets, length checks, the CRC
+    trailer) was written for the CRC-16 layout, so a reply is converted
+    once, when it arrives, instead of teaching every parser both layouts.
+    """
+    frame = bytearray(packet[:-1])
+    frame[1] += 1
+    frame.extend(b'\x00\x00')
+    return bytes(sign_crc16(frame))
 
 
 @dataclass
@@ -359,6 +409,11 @@ class DelongiPrimadonna:
         self.last_time_sync = 0.0
         self._lock = asyncio.Lock()
         self._rx_buffer = bytearray()
+        # Which frame checksum the machine uses (CHECKSUM_CRC16 or
+        # CHECKSUM_XOR); None until a valid reply has shown it. Commands
+        # go out as CRC-16 until then.
+        self.checksum_mode: str | None = None
+        self._checksum_event: asyncio.Event | None = None
         self._response_event = None
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
@@ -592,6 +647,8 @@ class DelongiPrimadonna:
                     timeout=10,
                 )
                 self.connected = True
+                if self.checksum_mode is None:
+                    await self._detect_checksum(client)
             except asyncio.CancelledError:
                 try:
                     await asyncio.wait_for(client.disconnect(), timeout=5)
@@ -622,6 +679,51 @@ class DelongiPrimadonna:
             raise
         finally:
             self._connecting = False
+
+    async def _detect_checksum(self, client) -> None:
+        """Find out whether the machine uses the one-byte checksum.
+
+        Sends a status poll in the one-byte format. A machine that uses
+        CRC-16 drops it, as it drops any frame with a checksum it does not
+        accept, so the only cost there is one unanswered write. The mode is
+        set by _process_raw_data when a valid reply arrives; without one it
+        stays unknown, commands keep going out as CRC-16 and the probe is
+        repeated on the next connection.
+        """
+        self._checksum_event = asyncio.Event()
+        try:
+            await client.write_gatt_char(
+                CONTROLL_CHARACTERISTIC, bytearray(XOR_STATUS_PROBE)
+            )
+            await asyncio.wait_for(
+                self._checksum_event.wait(), CHECKSUM_PROBE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            _LOGGER.debug(
+                'No reply to the one-byte checksum probe, using CRC-16'
+            )
+        except BleakError as error:
+            _LOGGER.debug('Checksum probe failed: %s', error)
+        finally:
+            self._checksum_event = None
+
+    def _set_checksum_mode(self, mode: str) -> None:
+        """Remember the machine's checksum, logging the first finding."""
+        if self.checksum_mode != mode:
+            _LOGGER.info(
+                '%s uses %s frame checksums',
+                self.mac,
+                'one-byte' if mode == CHECKSUM_XOR else 'CRC-16',
+            )
+        self.checksum_mode = mode
+        if self._checksum_event is not None:
+            self._checksum_event.set()
+
+    def _to_wire(self, message) -> bytearray:
+        """Sign a CRC-16 layout command in the machine's own format."""
+        if self.checksum_mode == CHECKSUM_XOR:
+            return to_xor_frame(message)
+        return sign_crc16(message)
 
     def _make_switch_command(self):
         """Make hex command.
@@ -749,7 +851,17 @@ class DelongiPrimadonna:
 
             packet = bytes(self._rx_buffer[:msg_len])
 
-            if not self._has_valid_crc(packet):
+            if self._has_valid_crc(packet):
+                self._set_checksum_mode(CHECKSUM_CRC16)
+            elif (
+                self.checksum_mode != CHECKSUM_CRC16
+                and has_valid_xor_checksum(packet)
+            ):
+                # Only trusted until CRC-16 is confirmed: a corrupt CRC-16
+                # frame would pass a one-byte check one time in 256.
+                self._set_checksum_mode(CHECKSUM_XOR)
+                packet = to_crc16_frame(packet)
+            else:
                 _LOGGER.debug(
                     "Discarding invalid BLE frame candidate: %s",
                     hexlify(packet, " "),
@@ -764,9 +876,10 @@ class DelongiPrimadonna:
         """Handle notifications from the device."""
         answer_id = value[2] if len(value) > 2 else None
         expected_statistics_start = self._expected_statistics_start
+        is_statistics = answer_id in (0xA2, STATISTICS_CONTIGUOUS)
         response_start = (
             ((value[4] << 8) | value[5])
-            if answer_id == 0xA2 and len(value) >= 12
+            if is_statistics and len(value) >= 12
             else None
         )
         statistics_response_matches = (
@@ -805,9 +918,12 @@ class DelongiPrimadonna:
             )
             if profile_id is not None and status == 0:
                 self.active_profile_id = profile_id
-        elif answer_id == 0xA2:
+        elif is_statistics:
             if statistics_response_matches:
-                await self._parse_statistics(value)
+                if answer_id == STATISTICS_CONTIGUOUS:
+                    self._parse_contiguous_statistics(value)
+                else:
+                    await self._parse_statistics(value)
             else:
                 _LOGGER.debug(
                     "Ignoring unexpected statistics response: "
@@ -825,7 +941,7 @@ class DelongiPrimadonna:
             response_matches = (
                 statistics_response_matches
                 if expected_statistics_start is not None
-                else answer_id != 0xA2
+                else not is_statistics
             )
             if response_matches:
                 self._response_event.set()
@@ -1026,7 +1142,7 @@ class DelongiPrimadonna:
                     )
                     self.hostname = self.name or DEFAULT_DEVICE_NAME
                 await self._client.write_gatt_char(
-                    uuid.UUID(CONTROLL_CHARACTERISTIC), bytearray(DEBUG)
+                    uuid.UUID(CONTROLL_CHARACTERISTIC), self._to_wire(DEBUG)
                 )
                 self.connected = True
             except BleakDBusError as error:
@@ -1123,19 +1239,25 @@ class DelongiPrimadonna:
                 written = 0
                 try:
                     await self._connect()
-                    crc = crc_hqx(bytearray(message_to_send[:-2]), 0x1D0F)
-                    crc_bytes = crc.to_bytes(2, byteorder='big')
-                    message_to_send[-2] = crc_bytes[0]
-                    message_to_send[-1] = crc_bytes[1]
+                    if (
+                        self.checksum_mode == CHECKSUM_XOR
+                        and len(message_to_send) > 2
+                        and message_to_send[2] == 0xA2
+                    ):
+                        # These machines only answer the contiguous form
+                        message_to_send[2] = STATISTICS_CONTIGUOUS
+                    wire = self._to_wire(message_to_send)
                     _LOGGER.info(
                         'Send command: %s',
-                        hexlify(bytearray(message_to_send), " ")
+                        hexlify(wire, " ")
                     )
 
                     self._response_event = asyncio.Event()
                     if (
                         len(message_to_send) > 5
-                        and message_to_send[2] == 0xA2
+                        and message_to_send[2] in (
+                            0xA2, STATISTICS_CONTIGUOUS
+                        )
                     ):
                         self._expected_statistics_start = (
                             message_to_send[4] << 8
@@ -1149,7 +1271,7 @@ class DelongiPrimadonna:
                         # (ATT MTU 23). Coffee Link splits longer frames into
                         # 20-byte writes and the machine reassembles them by
                         # the frame's length byte, so do the same.
-                        data = bytearray(message_to_send)
+                        data = wire
                         step = MAX_WRITE_LENGTH
                         try:
                             for start in range(0, len(data), step):
@@ -1179,7 +1301,7 @@ class DelongiPrimadonna:
                                 'Timeout waiting for a reply to the %s '
                                 'command: %s',
                                 describe_command(message_to_send),
-                                hexlify(bytearray(message_to_send), " ")
+                                hexlify(wire, " ")
                             )
                     finally:
                         self._response_event = None
@@ -1266,6 +1388,30 @@ class DelongiPrimadonna:
             )
             current_offset += 6
 
+        self._update_derived_statistics()
+
+    def _parse_contiguous_statistics(self, data: bytes) -> None:
+        """Parse a 0xA1 statistics reply.
+
+        Layout (CRC-16 layout, see to_crc16_frame): d0 <len> a1 <bank>
+        <start hi> <start lo>, then one 4-byte big-endian value for each
+        parameter from start onwards, then the CRC.
+        """
+        if len(data) < 12:
+            return
+        _LOGGER.debug(
+            "Statistics Parser. Raw: %s", hexlify(data, " ").decode('utf-8')
+        )
+        pid = (data[4] << 8) | data[5]
+        for offset in range(6, len(data) - 2 - 3, 4):
+            self.statistics[pid] = int.from_bytes(
+                data[offset:offset + 4], byteorder='big'
+            )
+            pid += 1
+        self._update_derived_statistics()
+
+    def _update_derived_statistics(self) -> None:
+        """Recalculate the statistics combined from several counters."""
         # Calculate combined values for total coffee
         if 3000 in self.statistics or 3077 in self.statistics:
             total = self.statistics.get(3000, 0) + self.statistics.get(3077, 0)
