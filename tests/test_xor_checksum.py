@@ -638,3 +638,34 @@ async def test_no_profile_names_asked_while_the_machine_is_off(monkeypatch):
 
     assert not any(w[2] == 0xA4 for w in client.writes)
     assert device._profiles_loaded is False
+
+
+# A flat white on a 650.55 (2026-12-12): caddy on and cleaning, milk
+# being poured, caddy off
+CADDY_CLEANING = bytes.fromhex(
+    "d0 1a 75 0f 00 00 00 00 00 05 01 00 00 cc 01 00 00 00 73 0c 03 73 4b"
+    " 00 0a 44")
+FLAT_WHITE_MILK = bytes.fromhex(
+    "d0 1a 75 0f 00 00 00 00 00 02 05 00 00 44 01 00 d8 00 12 07 07 6f 34"
+    " 0a 0a 23")
+CADDY_REMOVED = bytes.fromhex(
+    "d0 1a 75 0f 00 00 00 00 00 04 00 00 00 20 01 00 00 00 a6 07 00 71 63"
+    " 00 14 00")
+
+
+async def test_long_frame_reports_the_milk_caddy_and_progress():
+    device = make_device()
+    device.checksum_mode = CHECKSUM_XOR
+
+    await feed(device, [with_xor(CADDY_CLEANING)])
+    assert device.status == "cleaning_milk_spout"
+    assert device.steam_nozzle == "milk_frother_cleaning"
+
+    await feed(device, [with_xor(FLAT_WHITE_MILK)])
+    assert device.steam_nozzle == "milk_frother"
+    assert device.is_dispensing is True
+    assert device.dispensing_percentage == 0x23
+
+    await feed(device, [with_xor(CADDY_REMOVED)])
+    assert device.steam_nozzle == "detached"
+    assert device.is_dispensing is False

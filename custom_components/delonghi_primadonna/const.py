@@ -289,6 +289,10 @@ MONITOR_LONG_STATUS_INDEX = 19
 MONITOR_LONG_SWITCHES_INDEX = 9
 MONITOR_LONG_ALARMS_INDEX = 11
 MONITOR_LONG_IGNORED_SWITCHES = 0x0004
+# Milk caddy attached (bytes 9-10 bit 0x0100) and the dispensing progress
+# in per cent (byte 25), from a flat white made on a 650.55, 2026-12-12
+MONITOR_LONG_CADDY_SWITCH = 0x0100
+MONITOR_LONG_PROGRESS_INDEX = 25
 
 # Frame checksums. Most machines end every frame with a CRC-16 (two
 # bytes); some, such as the PrimaDonna ELITE 650.55.MS in issue #189,

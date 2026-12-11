@@ -39,7 +39,8 @@ from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     ESPRESSO2_OFF, ESPRESSO2_ON, ESPRESSO_OFF, ESPRESSO_ON,
                     HOTWATER_OFF, HOTWATER_ON, LONG_OFF, LONG_ON,
                     MACHINE_STATUS, MONITOR_LONG_ALARMS_INDEX,
-                    MONITOR_LONG_IGNORED_SWITCHES, MONITOR_LONG_MIN_LENGTH,
+                    MONITOR_LONG_CADDY_SWITCH, MONITOR_LONG_IGNORED_SWITCHES,
+                    MONITOR_LONG_MIN_LENGTH, MONITOR_LONG_PROGRESS_INDEX,
                     MONITOR_LONG_STATUS_INDEX, MONITOR_LONG_SWITCHES_INDEX,
                     NAME_CHARACTERISTIC, NOZZLE_STATE, PARAM_SWITCHES,
                     START_COFFEE, STATISTIC_COFFEE_WITH_MILK,
@@ -177,7 +178,16 @@ def parse_monitor_data(data: bytes) -> MonitorData | None:
         # MONITOR_LONG_* in const.py. Reading it as the short frame showed
         # these machines as "descaling" whenever they were on.
         status = data[MONITOR_LONG_STATUS_INDEX]
-        nozzle_state = data[4]
+        # The phase of the running program: 7 then 11 while a flat white
+        # poured its milk, with the state still "ready"
+        sub_status = data[MONITOR_LONG_STATUS_INDEX + 1]
+        i = MONITOR_LONG_SWITCHES_INDEX
+        if (data[i] + (data[i + 1] << 8)) & MONITOR_LONG_CADDY_SWITCH:
+            # Byte 4 stays 0 on these machines: the caddy is a switch bit
+            nozzle_state = 3 if status == 12 else 2
+        else:
+            nozzle_state = 0
+        percentage = data[MONITOR_LONG_PROGRESS_INDEX]
         switches = long_frame_switches(data)
         i = MONITOR_LONG_ALARMS_INDEX
         alarms = data[i] + (data[i + 1] << 8)
