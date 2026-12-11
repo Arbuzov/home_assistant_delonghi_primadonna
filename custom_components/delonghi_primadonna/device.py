@@ -80,6 +80,8 @@ class DeviceNotVisible(BleakError):
 START_BYTE = 0xD0
 # Seconds to wait for a reply to XOR_STATUS_PROBE after connecting.
 CHECKSUM_PROBE_TIMEOUT = 3
+# While the checksum is unknown, probe again at most this often (seconds)
+CHECKSUM_REPROBE_INTERVAL = 60
 PROFILE_REPLY_TIMEOUT = 5
 
 
@@ -438,6 +440,10 @@ class DelongiPrimadonna:
         # go out as CRC-16 until then.
         self.checksum_mode: str | None = None
         self._checksum_event: asyncio.Event | None = None
+        self._last_probe = 0.0
+        # The frame as received, while _handle_data runs on its CRC-16
+        # layout copy (one-byte checksum machines)
+        self._wire_packet: bytes | None = None
         self._response_event = None
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
@@ -478,6 +484,9 @@ class DelongiPrimadonna:
         self._profile_request_start = 1
         # Set when a profile-names reply arrives (split requests only)
         self._profile_reply: asyncio.Event | None = None
+        self._profile_lock = asyncio.Lock()
+        # Clock writes are two commands on one-byte checksum machines
+        self._clock_lock = asyncio.Lock()
 
         # Build dynamic beverage list from machine recipes
         # name -> {id, coffee_qty, milk_qty}
@@ -641,6 +650,14 @@ class DelongiPrimadonna:
     async def _connect(self):
         """Connect to the device."""
         if self._client is not None and self._client.is_connected:
+            if (
+                self.checksum_mode is None
+                and time.monotonic() - self._last_probe
+                > CHECKSUM_REPROBE_INTERVAL
+            ):
+                # A lost probe reply must not leave a one-byte machine on
+                # CRC-16 for as long as it stays connected
+                await self._detect_checksum(self._client)
             return
 
         self._client = None
@@ -719,6 +736,7 @@ class DelongiPrimadonna:
         repeated on the next connection.
         """
         self._checksum_event = asyncio.Event()
+        self._last_probe = time.monotonic()
         try:
             await client.write_gatt_char(
                 CONTROLL_CHARACTERISTIC, bytearray(XOR_STATUS_PROBE)
@@ -882,12 +900,20 @@ class DelongiPrimadonna:
             if self._has_valid_crc(packet):
                 self._set_checksum_mode(CHECKSUM_CRC16)
             elif (
-                self.checksum_mode != CHECKSUM_CRC16
+                (
+                    self.checksum_mode == CHECKSUM_XOR
+                    or (
+                        self.checksum_mode is None
+                        and self._checksum_event is not None
+                    )
+                )
                 and has_valid_xor_checksum(packet)
             ):
-                # Only trusted until CRC-16 is confirmed: a corrupt CRC-16
-                # frame would pass a one-byte check one time in 256.
+                # The one-byte mode is only taken from a reply to the probe:
+                # a corrupt CRC-16 frame passes the one-byte check one time
+                # in 256, and must not switch a CRC-16 machine over.
                 self._set_checksum_mode(CHECKSUM_XOR)
+                self._wire_packet = packet
                 packet = to_crc16_frame(packet)
             else:
                 _LOGGER.debug(
@@ -898,7 +924,10 @@ class DelongiPrimadonna:
                 continue
 
             del self._rx_buffer[:msg_len]
-            await self._handle_data(sender, packet)
+            try:
+                await self._handle_data(sender, packet)
+            finally:
+                self._wire_packet = None
 
     async def _handle_data(self, sender, value):
         """Handle notifications from the device."""
@@ -920,6 +949,12 @@ class DelongiPrimadonna:
             monitor_data = parse_monitor_data(value)
             if monitor_data:
                 self._handle_monitor_data(monitor_data, answer_id, value)
+        elif answer_id == 0xA4 and (
+            self.checksum_mode == CHECKSUM_XOR and self._profile_reply is None
+        ):
+            # Split requests: a reply with no request waiting may belong to
+            # an earlier, timed-out batch, so it cannot be placed
+            _LOGGER.debug('Ignoring a profile names reply nobody waits for')
         elif answer_id == 0xA4:
             parsed = {}
             try:
@@ -976,7 +1011,11 @@ class DelongiPrimadonna:
             if response_matches:
                 self._response_event.set()
 
-        hex_value = hexlify(value, ' ')
+        # Log and report the frame as the machine sent it
+        received = (
+            self._wire_packet if self._wire_packet is not None else value
+        )
+        hex_value = hexlify(received, ' ')
 
         if self._device_status != hex_value:
             _LOGGER.info(
@@ -984,7 +1023,7 @@ class DelongiPrimadonna:
                 hex_value,
                 sender
             )
-            await self._event_trigger(value)
+            await self._event_trigger(received)
 
         self._device_status = hex_value
 
@@ -1203,14 +1242,16 @@ class DelongiPrimadonna:
                 raise
 
         if self.connected and not self._profiles_loaded:
-            await self._load_profile_names()
+            async with self._profile_lock:
+                if not self._profiles_loaded:
+                    # Retried on the next call when incomplete
+                    self._profiles_loaded = await self._load_profile_names()
             # Default to first profile until the user switches
             if self.active_profile_id is None:
                 self.active_profile_id = 1
-            self._profiles_loaded = True
 
-    async def _load_profile_names(self) -> None:
-        """Request the profile names (0xA4).
+    async def _load_profile_names(self) -> bool:
+        """Request the profile names (0xA4); False if left incomplete.
 
         One request covers every profile, except on machines with the
         one-byte checksum: through an ESPHome proxy part of that 131-byte
@@ -1238,33 +1279,68 @@ class DelongiPrimadonna:
                     self._profile_reply.wait(), PROFILE_REPLY_TIMEOUT
                 )
             except asyncio.TimeoutError:
+                # Stop here: a late reply to this batch must not be taken
+                # for the next one's
                 _LOGGER.debug('No profile names for %d onwards', first)
+                return False
             finally:
                 self._profile_reply = None
+        return True
+
+    async def _ensure_checksum_mode(self) -> None:
+        """Connect first if the machine's checksum is not known yet.
+
+        For callers that pick a machine-specific path before sending.
+        """
+        if self.checksum_mode is not None:
+            return
+        async with self._lock:
+            try:
+                await self._connect()
+            except Exception as error:  # noqa: BLE001
+                # send_command reports and retries connection problems
+                _LOGGER.debug('Could not connect yet: %s', error)
 
     async def set_time(self, dt: datetime) -> None:
         """Set device clock from provided datetime."""
+        await self._ensure_checksum_mode()
         if self.checksum_mode == CHECKSUM_XOR:
             # The clock is two settings on these machines (issue #189).
             # They take no seconds, so write the next whole minute as it
             # starts: written mid-minute, the clock ran up to a minute slow.
-            target = (dt + timedelta(minutes=1)).replace(
-                second=0, microsecond=0)
-            await asyncio.sleep((target - dt).total_seconds())
-            await self._write_setting(XOR_CLOCK_HOUR_PARAM, target.hour)
-            await self._write_setting(XOR_CLOCK_MINUTE_PARAM, target.minute)
+            # One sync at a time, so two cannot mix hours and minutes.
+            async with self._clock_lock:
+                target = (dt + timedelta(minutes=1)).replace(
+                    second=0, microsecond=0)
+                await asyncio.sleep((target - dt).total_seconds())
+                if not await self._write_setting(
+                    XOR_CLOCK_HOUR_PARAM, target.hour
+                ):
+                    _LOGGER.warning(
+                        'Clock not set: the machine did not answer')
+                    return
+                if not await self._write_setting(
+                    XOR_CLOCK_MINUTE_PARAM, target.minute
+                ):
+                    _LOGGER.warning(
+                        'Clock half set: the hour was written, the minute '
+                        'was not answered')
             return
         packet = BYTES_TIME_COMMAND.copy()
         packet[4] = dt.hour & 0xFF
         packet[5] = dt.minute & 0xFF
         await self.send_command(packet)
 
-    async def _write_setting(self, param: int, value: int) -> None:
-        """Write a one-byte setting (0x90), as Coffee Link does."""
+    async def _write_setting(self, param: int, value: int) -> bool:
+        """Write a one-byte setting (0x90), as Coffee Link does.
+
+        False when nothing came back; True is not a proof of acceptance
+        (see send_command).
+        """
         packet = BYTES_SWITCH_COMMAND.copy()
         packet[5] = param
         packet[9] = value & 0xFF
-        await self.send_command(packet)
+        return await self.send_command(packet)
 
     def profile_name(self, profile_id: int | None) -> str | None:
         """Return the name for a profile id, or None if unknown."""
@@ -1536,12 +1612,12 @@ class DelongiPrimadonna:
         if XOR_MILK_CLEANING_STATISTIC in stats:
             stats[STATISTIC_MILK_CLEANING] = stats[
                 XOR_MILK_CLEANING_STATISTIC]
-        if any(i in stats for i in XOR_COFFEE_STATISTICS):
-            stats[-3077] = sum(
-                stats.get(i, 0) for i in XOR_COFFEE_STATISTICS)
-        if any(i in stats for i in XOR_MILK_BEVERAGE_STATISTICS):
+        # Totals only once every counter in them has been read
+        if all(i in stats for i in XOR_COFFEE_STATISTICS):
+            stats[-3077] = sum(stats[i] for i in XOR_COFFEE_STATISTICS)
+        if all(i in stats for i in XOR_MILK_BEVERAGE_STATISTICS):
             stats[STATISTIC_COFFEE_WITH_MILK] = sum(
-                stats.get(i, 0) for i in XOR_MILK_BEVERAGE_STATISTICS)
+                stats[i] for i in XOR_MILK_BEVERAGE_STATISTICS)
         if 106 in stats:
             stats[10106] = round(stats[106] / 2000.0, 2)
 
@@ -1559,6 +1635,8 @@ class DelongiPrimadonna:
                 return
 
             self._last_stats_request = current_time
+            # The counters to read depend on the machine
+            await self._ensure_checksum_mode()
             if self.checksum_mode == CHECKSUM_XOR:
                 for start, count in XOR_STATISTICS_REQUESTS:
                     if not await self.get_statistics(start, count):

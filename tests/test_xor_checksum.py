@@ -69,6 +69,18 @@ def make_device():
     return device
 
 
+def probing(device):
+    """A device waiting for the reply to its checksum probe."""
+    device._checksum_event = asyncio.Event()
+    return device
+
+
+async def answered_wait_for(awaitable, timeout):
+    """asyncio.wait_for, as if the machine had answered."""
+    awaitable.close()
+    return True
+
+
 async def feed(device, chunks):
     for chunk in chunks:
         await device._process_raw_data(None, chunk)
@@ -101,7 +113,7 @@ async def test_reply_converts_to_the_crc16_layout():
 
 
 async def test_one_byte_reply_sets_the_mode_and_is_handled():
-    device = make_device()
+    device = probing(make_device())
 
     await feed(device, SWITCHES_REPLY)
 
@@ -110,8 +122,31 @@ async def test_one_byte_reply_sets_the_mode_and_is_handled():
     assert device.switches.cup_light is True
 
 
-async def test_one_byte_reply_is_reassembled_from_small_notifications():
+async def test_one_byte_frame_without_a_probe_is_not_trusted():
+    # Could be a corrupt CRC-16 frame that passes the one-byte check
     device = make_device()
+
+    await feed(device, SWITCHES_REPLY)
+
+    assert device.checksum_mode is None
+    assert device._switches_raw is None
+
+
+async def test_event_carries_the_frame_as_received():
+    device = probing(make_device())
+    events = []
+
+    async def record(value):
+        events.append(bytes(value))
+
+    device._event_trigger = record
+    await feed(device, SWITCHES_REPLY)
+
+    assert events == [b"".join(SWITCHES_REPLY)]
+
+
+async def test_one_byte_reply_is_reassembled_from_small_notifications():
+    device = probing(make_device())
     device._expected_statistics_start = 100
     device._response_event = asyncio.Event()
     chunks = [STATISTICS_100_REPLY[i:i + 6]
@@ -248,6 +283,24 @@ PROFILES_4_6 = bytes.fromhex(
 
 
 async def test_profile_names_are_requested_three_at_a_time(monkeypatch):
+    monkeypatch.setattr("asyncio.wait_for", answered_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+    device.checksum_mode = CHECKSUM_XOR
+    device._n_profiles = 6
+
+    assert await device._load_profile_names() is True
+
+    assert client.writes == [
+        unhexlify("0d06a4f0010308"),
+        unhexlify("0d06a4f0040608"),
+    ]
+
+
+async def test_profile_loading_stops_at_an_unanswered_batch(monkeypatch):
+    # Otherwise a late reply to it would be taken for the next batch's
     monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
     client = RecordingClient()
     device = make_device()
@@ -256,12 +309,16 @@ async def test_profile_names_are_requested_three_at_a_time(monkeypatch):
     device.checksum_mode = CHECKSUM_XOR
     device._n_profiles = 6
 
-    await device._load_profile_names()
+    assert await device._load_profile_names() is False
 
-    assert client.writes == [
-        unhexlify("0d06a4f0010308"),
-        unhexlify("0d06a4f0040608"),
-    ]
+    assert client.writes == [unhexlify("0d06a4f0010308")]
+
+    # ... and a reply arriving after that is not placed anywhere
+    named = bytearray(PROFILES_4_6)
+    named[4:8] = "AB".encode("utf-16-be")
+    await feed(device, [bytes(named[:-1]) + bytes([xor_checksum(
+        named[:-1])])])
+    assert "AB" not in device._profiles.values()
 
 
 async def test_crc16_machines_ask_for_all_profiles_at_once(monkeypatch):
@@ -339,6 +396,7 @@ async def test_long_status_frame_reads_the_state_from_byte_19():
     ):
         assert has_valid_xor_checksum(frame), frame.hex()
         device = make_device()
+        device.checksum_mode = CHECKSUM_XOR
         await feed(device, [frame])
         assert device.switches.is_on is is_on
         assert device.service == 0
@@ -381,6 +439,14 @@ STATS_110 = bytes.fromhex(
     "d0 2e a1 0f 00 6e 00 00 00 19 00 00 00 10 00 00 00 04 00 00 00 00 00 "
     "00 00 0d 00 00 0f 27 00 00 01 1c 00 00 00 c0 00 00 0e 47 00 00 00 5f "
     "88")
+STATS_180 = bytes.fromhex(
+    "d0 2e a1 0f 00 b4 00 00 00 00 00 00 00 00 00 00 25 dc 00 00 b9 c6 00 "
+    "00 10 3e 00 00 44 c0 00 00 1d f8 00 00 1f ef 00 05 05 fb 00 04 5b fa "
+    "d6")
+STATS_150 = bytes.fromhex(
+    "d0 2e a1 0f 00 96 00 0a ed 78 00 00 00 08 00 00 00 04 00 00 08 cf 00 "
+    "00 00 00 00 00 00 00 00 00 00 00 00 00 02 7a 00 00 00 00 00 00 00 00 "
+    "bf")
 STATS_160 = bytes.fromhex(
     "d0 2e a1 0f 00 a0 00 00 00 00 00 00 00 00 00 00 00 87 00 00 00 7a 00 "
     "00 00 13 00 00 00 2a 00 00 00 00 00 00 00 3e 00 00 04 04 00 00 00 00 "
@@ -394,7 +460,8 @@ STATS_170 = bytes.fromhex(
 async def test_statistics_match_the_machines_screen():
     device = make_device()
     device.checksum_mode = CHECKSUM_XOR
-    for reply in (STATISTICS_100_REPLY, STATS_110, STATS_160, STATS_170):
+    for reply in (STATISTICS_100_REPLY, STATS_110, STATS_150, STATS_160,
+                  STATS_170, STATS_180):
         # As set by send_command for the matching request
         device._expected_statistics_start = (reply[4] << 8) | reply[5]
         await feed(device, [reply])
@@ -407,7 +474,7 @@ async def test_statistics_match_the_machines_screen():
 
 
 async def test_clock_is_set_through_its_two_settings(monkeypatch):
-    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    monkeypatch.setattr("asyncio.wait_for", answered_wait_for)
     client = RecordingClient()
     device = make_device()
     device._client = client
@@ -434,7 +501,7 @@ async def test_clock_is_set_through_its_two_settings(monkeypatch):
 
 
 async def test_clock_written_at_midnight_rolls_over(monkeypatch):
-    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    monkeypatch.setattr("asyncio.wait_for", answered_wait_for)
     client = RecordingClient()
     device = make_device()
     device._client = client
@@ -468,6 +535,7 @@ def with_xor(frame):
 
 async def test_long_frame_reports_the_water_tank():
     device = make_device()
+    device.checksum_mode = CHECKSUM_XOR
     await feed(device, [with_xor(TANK_ABSENT)])
     assert MachineSwitch.WATER_TANK_ABSENT in device.active_switches
     assert MachineSwitch.MOTOR_DOWN not in device.active_switches
@@ -481,3 +549,71 @@ async def test_long_frame_reports_the_water_tank():
     await feed(device, [STATUS_READY])
     assert device.active_switches == []
     assert device.status == MACHINE_STATUS[7]
+
+
+async def test_totals_wait_for_every_counter():
+    device = make_device()
+    device.checksum_mode = CHECKSUM_XOR
+    # 160-169 and 170-179 only: 158-159 and 180-181 are missing
+    for reply in (STATS_160, STATS_170):
+        device._expected_statistics_start = (reply[4] << 8) | reply[5]
+        await feed(device, [reply])
+
+    assert -3077 not in device.statistics
+    assert STATISTIC_COFFEE_WITH_MILK not in device.statistics
+
+
+async def test_unanswered_hour_leaves_the_minute_alone(monkeypatch):
+    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+    device.checksum_mode = CHECKSUM_XOR
+
+    async def fake_sleep(seconds):
+        pass
+
+    monkeypatch.setattr("asyncio.sleep", fake_sleep)
+
+    await device.set_time(datetime(2026, 12, 11, 23, 1, 18))
+
+    assert [w[5] for w in client.writes] == [0x5F]
+
+
+async def test_unknown_checksum_is_probed_again_on_a_live_connection(
+        monkeypatch):
+    # The first probe's reply was lost, but the connection stayed up
+    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+
+    await device._connect()
+    assert client.writes == [bytes(XOR_STATUS_PROBE)]
+
+    # Not again straight away
+    await device._connect()
+    assert client.writes == [bytes(XOR_STATUS_PROBE)]
+
+
+async def test_clock_waits_for_the_checksum_before_choosing(monkeypatch):
+    monkeypatch.setattr("asyncio.wait_for", answered_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+
+    async def connect_and_detect():
+        device.checksum_mode = CHECKSUM_XOR
+
+    device._connect = connect_and_detect
+
+    async def fake_sleep(seconds):
+        pass
+
+    monkeypatch.setattr("asyncio.sleep", fake_sleep)
+
+    await device.set_time(datetime(2026, 12, 11, 23, 1, 18))
+
+    # The settings, not the clock command (0xE2) this machine ignores
+    assert [w[2] for w in client.writes] == [0x90, 0x90]
