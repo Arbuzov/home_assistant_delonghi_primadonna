@@ -38,13 +38,18 @@ from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     DEVICE_TURNOFF, DOMAIN, DOPPIO_OFF, DOPPIO_ON,
                     ESPRESSO2_OFF, ESPRESSO2_ON, ESPRESSO_OFF, ESPRESSO_ON,
                     HOTWATER_OFF, HOTWATER_ON, LONG_OFF, LONG_ON,
-                    MACHINE_STATUS, MONITOR_LONG_MIN_LENGTH,
-                    MONITOR_LONG_STATUS_INDEX, NAME_CHARACTERISTIC,
-                    NOZZLE_STATE, PARAM_SWITCHES, START_COFFEE,
+                    MACHINE_STATUS, MONITOR_LONG_ALARMS_INDEX,
+                    MONITOR_LONG_IGNORED_SWITCHES, MONITOR_LONG_MIN_LENGTH,
+                    MONITOR_LONG_STATUS_INDEX, MONITOR_LONG_SWITCHES_INDEX,
+                    NAME_CHARACTERISTIC, NOZZLE_STATE, PARAM_SWITCHES,
+                    START_COFFEE, STATISTIC_MILK_CLEANING,
                     STATISTICS_CONTIGUOUS, STEAM_OFF, STEAM_ON,
                     SWITCH_BIT_CUP_LIGHT, SWITCH_BIT_ENERGY_SAVE,
                     SWITCH_BIT_SOUNDS, WATER_SHORTAGE, WATER_TANK_DETACHED,
-                    XOR_CHECKSUM_SEED, XOR_STATUS_PROBE)
+                    XOR_CHECKSUM_SEED, XOR_CLOCK_HOUR_PARAM,
+                    XOR_CLOCK_MINUTE_PARAM, XOR_COFFEE_STATISTICS,
+                    XOR_MILK_BEVERAGE_STATISTICS, XOR_MILK_CLEANING_STATISTIC,
+                    XOR_STATISTICS_REQUESTS, XOR_STATUS_PROBE)
 from .machine_switch import MachineSwitch, parse_switches
 from .model import get_machine_model
 
@@ -142,6 +147,12 @@ def describe_command(message) -> str:
     return COMMAND_NAMES.get(message[2], f'0x{message[2]:02x}')
 
 
+def long_frame_switches(data: bytes) -> int:
+    """Switch bits of a 27-byte monitor frame, in the short frame's order."""
+    i = MONITOR_LONG_SWITCHES_INDEX
+    return (data[i] + (data[i + 1] << 8)) & ~MONITOR_LONG_IGNORED_SWITCHES
+
+
 def parse_monitor_data(data: bytes) -> MonitorData | None:
     """Parse Monitor Data packet (v1 0x70 or v2 0x75)"""
     if len(data) < 3:
@@ -158,12 +169,14 @@ def parse_monitor_data(data: bytes) -> MonitorData | None:
     percentage = 0
 
     if answer_id == 0x75 and len(data) >= MONITOR_LONG_MIN_LENGTH:
-        # 27-byte frame (one-byte checksum machines, issue #189). Only the
-        # state is known: the alarm and switch bytes of the short frame
-        # hold other values here, so they are left out rather than misread
-        # (byte 9 used to show these machines as "descaling").
+        # 27-byte frame (one-byte checksum machines, issue #189); see
+        # MONITOR_LONG_* in const.py. Reading it as the short frame showed
+        # these machines as "descaling" whenever they were on.
         status = data[MONITOR_LONG_STATUS_INDEX]
         nozzle_state = data[4]
+        switches = long_frame_switches(data)
+        i = MONITOR_LONG_ALARMS_INDEX
+        alarms = data[i] + (data[i + 1] << 8)
 
     elif answer_id == 0x75:  # MonitorDataV2
         if len(data) < 14:
@@ -1018,9 +1031,13 @@ class DelongiPrimadonna:
                 f"State {monitor_data.status}"
             )
 
-        # Active switches (v2 only; v1 uses different byte offsets, and the
-        # long frame keeps its switches elsewhere)
-        if answer_id == 0x75 and len(raw_packet) < MONITOR_LONG_MIN_LENGTH:
+        # Active switches (v2 only; v1 uses different byte offsets)
+        if answer_id == 0x75 and len(raw_packet) >= MONITOR_LONG_MIN_LENGTH:
+            # Same bits as the short frame's bytes 5-6
+            mask = monitor_data.switches
+            self.active_switches = parse_switches(
+                bytes(5) + bytes([mask & 0xFF, mask >> 8]))
+        elif answer_id == 0x75:
             self.active_switches = parse_switches(raw_packet)
 
     def _parse_profile_response(
@@ -1227,9 +1244,21 @@ class DelongiPrimadonna:
 
     async def set_time(self, dt: datetime) -> None:
         """Set device clock from provided datetime."""
+        if self.checksum_mode == CHECKSUM_XOR:
+            # The clock is two settings on these machines (issue #189)
+            await self._write_setting(XOR_CLOCK_HOUR_PARAM, dt.hour)
+            await self._write_setting(XOR_CLOCK_MINUTE_PARAM, dt.minute)
+            return
         packet = BYTES_TIME_COMMAND.copy()
         packet[4] = dt.hour & 0xFF
         packet[5] = dt.minute & 0xFF
+        await self.send_command(packet)
+
+    async def _write_setting(self, param: int, value: int) -> None:
+        """Write a one-byte setting (0x90), as Coffee Link does."""
+        packet = BYTES_SWITCH_COMMAND.copy()
+        packet[5] = param
+        packet[9] = value & 0xFF
         await self.send_command(packet)
 
     def profile_name(self, profile_id: int | None) -> str | None:
@@ -1471,6 +1500,12 @@ class DelongiPrimadonna:
 
     def _update_derived_statistics(self) -> None:
         """Recalculate the statistics combined from several counters."""
+        if self.checksum_mode == CHECKSUM_XOR:
+            self._update_xor_statistics()
+            return
+        if 111 in self.statistics:
+            self.statistics[STATISTIC_MILK_CLEANING] = self.statistics[111]
+
         # Calculate combined values for total coffee
         if 3000 in self.statistics or 3077 in self.statistics:
             total = self.statistics.get(3000, 0) + self.statistics.get(3077, 0)
@@ -1487,6 +1522,21 @@ class DelongiPrimadonna:
             water_ml = self.statistics.get(106, 0)
             self.statistics[10106] = round(water_ml / 2000.0, 2)
 
+    def _update_xor_statistics(self) -> None:
+        """Derived statistics on one-byte checksum machines (#189)."""
+        stats = self.statistics
+        if XOR_MILK_CLEANING_STATISTIC in stats:
+            stats[STATISTIC_MILK_CLEANING] = stats[
+                XOR_MILK_CLEANING_STATISTIC]
+        if any(i in stats for i in XOR_COFFEE_STATISTICS):
+            stats[-3077] = sum(
+                stats.get(i, 0) for i in XOR_COFFEE_STATISTICS)
+        if any(i in stats for i in XOR_MILK_BEVERAGE_STATISTICS):
+            stats[-3003] = sum(
+                stats.get(i, 0) for i in XOR_MILK_BEVERAGE_STATISTICS)
+        if 106 in stats:
+            stats[10106] = round(stats[106] / 2000.0, 2)
+
     async def update_statistics(self) -> None:
         """Update statistics with throttling."""
         # Prevent concurrent updates from multiple sensors
@@ -1501,6 +1551,13 @@ class DelongiPrimadonna:
                 return
 
             self._last_stats_request = current_time
+            if self.checksum_mode == CHECKSUM_XOR:
+                for start, count in XOR_STATISTICS_REQUESTS:
+                    if not await self.get_statistics(start, count):
+                        return
+                    await asyncio.sleep(0.3)
+                return
+
             # Start sparse statistics sequence at parameter 100
             if not await self.get_statistics(100, 10):
                 return

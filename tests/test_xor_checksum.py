@@ -9,6 +9,7 @@ import asyncio
 import os
 import sys
 from binascii import unhexlify
+from datetime import datetime
 
 sys.path.append(
     os.path.abspath(
@@ -20,12 +21,17 @@ sys.path.append(
     )
 )
 
+# isort: off
+# (after the sys.path setup above)
 from delonghi_primadonna.const import (  # noqa: E402
     BYTES_LOAD_SWITCHES, BYTES_POWER, BYTES_STATISTICS_COMMAND,
-    BYTES_SWITCH_COMMAND, CHECKSUM_CRC16, CHECKSUM_XOR, DEBUG, MACHINE_STATUS,
-    XOR_STATUS_PROBE)
+    BYTES_SWITCH_COMMAND, CHECKSUM_CRC16, CHECKSUM_XOR, DEBUG, DEVICE_STATUS,
+    MACHINE_STATUS, STATISTIC_MILK_CLEANING, XOR_STATUS_PROBE)
 from delonghi_primadonna.device import (  # noqa: E402
-    DelongiPrimadonna, has_valid_xor_checksum, to_crc16_frame, to_xor_frame)
+    DelongiPrimadonna, has_valid_xor_checksum, to_crc16_frame, to_xor_frame,
+    xor_checksum)
+from delonghi_primadonna.machine_switch import MachineSwitch  # noqa: E402
+# isort: on
 
 CONFIG = {
     "mac": "00:11:22:33:44:55",
@@ -365,3 +371,85 @@ async def test_next_profile_request_waits_for_the_reply(monkeypatch):
     assert device._profiles[1] == "JR"
     assert device._profiles[2] == "KR"
     assert "JR" not in (device._profiles.get(4), device._profiles.get(5))
+
+
+# Statistics replies Coffee Link read, and the totals the machine's own
+# statistics screen showed: coffee only 318, with milk 4314, milk cleans
+# 3879, descales 16, water 1613 L
+STATS_110 = bytes.fromhex(
+    "d0 2e a1 0f 00 6e 00 00 00 19 00 00 00 10 00 00 00 04 00 00 00 00 00 "
+    "00 00 0d 00 00 0f 27 00 00 01 1c 00 00 00 c0 00 00 0e 47 00 00 00 5f "
+    "88")
+STATS_160 = bytes.fromhex(
+    "d0 2e a1 0f 00 a0 00 00 00 00 00 00 00 00 00 00 00 87 00 00 00 7a 00 "
+    "00 00 13 00 00 00 2a 00 00 00 00 00 00 00 3e 00 00 04 04 00 00 00 00 "
+    "5f")
+STATS_170 = bytes.fromhex(
+    "d0 2e a1 0f 00 aa 00 00 03 0c 00 00 01 6a 00 00 00 09 00 00 08 19 00 "
+    "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 "
+    "d3")
+
+
+async def test_statistics_match_the_machines_screen():
+    device = make_device()
+    device.checksum_mode = CHECKSUM_XOR
+    for reply in (STATISTICS_100_REPLY, STATS_110, STATS_160, STATS_170):
+        # As set by send_command for the matching request
+        device._expected_statistics_start = (reply[4] << 8) | reply[5]
+        await feed(device, [reply])
+
+    assert device.statistics[-3077] == 318
+    assert device.statistics[-3003] == 4314
+    assert device.statistics[STATISTIC_MILK_CLEANING] == 3879
+    assert device.statistics[105] == 16
+    assert device.statistics[10106] == 1613.0
+
+
+async def test_clock_is_set_through_its_two_settings(monkeypatch):
+    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    client = RecordingClient()
+    device = make_device()
+    device._client = client
+    device._connect = fake_connect
+    device.checksum_mode = CHECKSUM_XOR
+
+    await device.set_time(datetime(2026, 12, 11, 23, 2))
+
+    # Hour 0x17 to setting 0x5f, minute 0x02 to 0x60, in the frame layout
+    # Coffee Link writes settings with (0d 0a 90 0f 00 3f 00 00 00 29 db)
+    assert client.writes == [
+        bytes.fromhex("0d0a900f005f00000017") + bytes([0x85]),
+        bytes.fromhex("0d0a900f006000000002") + bytes([0xAF]),
+    ]
+    assert all(has_valid_xor_checksum(w) for w in client.writes)
+
+
+# Status while the water tank was emptied, then refilled: removed, put back
+# empty (alarm), removed to fill, put back
+TANK_ABSENT = bytes.fromhex(
+    "d0 1a 75 0f 00 00 00 00 00 14 00 00 00 00 00 00 00 00 01 07 00 77 35"
+    " 00 00 00")
+TANK_EMPTY = bytes.fromhex(
+    "d0 1a 75 0f 00 00 00 00 00 44 00 01 00 00 00 00 00 00 01 07 00 75 35"
+    " 00 00 00")
+
+
+def with_xor(frame):
+    return frame + bytes([xor_checksum(frame)])
+
+
+async def test_long_frame_reports_the_water_tank():
+    device = make_device()
+    await feed(device, [with_xor(TANK_ABSENT)])
+    assert MachineSwitch.WATER_TANK_ABSENT in device.active_switches
+    assert MachineSwitch.MOTOR_DOWN not in device.active_switches
+    assert device.status == MACHINE_STATUS[7]
+
+    await feed(device, [with_xor(TANK_EMPTY)])
+    assert device.status == DEVICE_STATUS[0]
+    assert MachineSwitch.WATER_LEVEL_LOW in device.active_switches
+    assert MachineSwitch.WATER_TANK_ABSENT not in device.active_switches
+
+    await feed(device, [STATUS_READY])
+    assert device.active_switches == []
+    assert device.status == MACHINE_STATUS[7]
