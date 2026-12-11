@@ -42,9 +42,9 @@ from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     MONITOR_LONG_IGNORED_SWITCHES, MONITOR_LONG_MIN_LENGTH,
                     MONITOR_LONG_STATUS_INDEX, MONITOR_LONG_SWITCHES_INDEX,
                     NAME_CHARACTERISTIC, NOZZLE_STATE, PARAM_SWITCHES,
-                    START_COFFEE, STATISTIC_MILK_CLEANING,
-                    STATISTICS_CONTIGUOUS, STEAM_OFF, STEAM_ON,
-                    SWITCH_BIT_CUP_LIGHT, SWITCH_BIT_ENERGY_SAVE,
+                    START_COFFEE, STATISTIC_COFFEE_WITH_MILK,
+                    STATISTIC_MILK_CLEANING, STATISTICS_CONTIGUOUS, STEAM_OFF,
+                    STEAM_ON, SWITCH_BIT_CUP_LIGHT, SWITCH_BIT_ENERGY_SAVE,
                     SWITCH_BIT_SOUNDS, WATER_SHORTAGE, WATER_TANK_DETACHED,
                     XOR_CHECKSUM_SEED, XOR_CLOCK_HOUR_PARAM,
                     XOR_CLOCK_MINUTE_PARAM, XOR_COFFEE_STATISTICS,
@@ -1505,6 +1505,9 @@ class DelongiPrimadonna:
             return
         if 111 in self.statistics:
             self.statistics[STATISTIC_MILK_CLEANING] = self.statistics[111]
+        if 3001 in self.statistics:
+            self.statistics[STATISTIC_COFFEE_WITH_MILK] = (
+                self.statistics[3001])
 
         # Calculate combined values for total coffee
         if 3000 in self.statistics or 3077 in self.statistics:
@@ -1532,7 +1535,7 @@ class DelongiPrimadonna:
             stats[-3077] = sum(
                 stats.get(i, 0) for i in XOR_COFFEE_STATISTICS)
         if any(i in stats for i in XOR_MILK_BEVERAGE_STATISTICS):
-            stats[-3003] = sum(
+            stats[STATISTIC_COFFEE_WITH_MILK] = sum(
                 stats.get(i, 0) for i in XOR_MILK_BEVERAGE_STATISTICS)
         if 106 in stats:
             stats[10106] = round(stats[106] / 2000.0, 2)

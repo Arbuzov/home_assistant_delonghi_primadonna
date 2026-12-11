@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base_entity import DelonghiDeviceEntity
-from .const import DOMAIN, STATISTIC_MILK_CLEANING
+from .const import DOMAIN, STATISTIC_COFFEE_WITH_MILK, STATISTIC_MILK_CLEANING
 from .device import NOZZLE_STATE, DelongiPrimadonna
 from .machine_switch import MachineSwitch
 
@@ -37,7 +37,7 @@ async def async_setup_entry(
             ),
             DelongiPrimadonnaStatisticsSensor(
                 delongh_device, hass, 'total_coffee_with_milk',
-                3001, 'Total Coffee with Milk',
+                STATISTIC_COFFEE_WITH_MILK, 'Total Coffee with Milk',
                 icon='mdi:coffee-outline',
             ),
             DelongiPrimadonnaStatisticsSensor(

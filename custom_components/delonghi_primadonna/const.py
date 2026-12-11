@@ -263,6 +263,10 @@ XOR_CLOCK_MINUTE_PARAM = 0x60
 # from the counter the machine uses (111, or 115 on the machines above)
 STATISTIC_MILK_CLEANING = -111
 
+# Key of the coffee with milk total: 3001, or on the machines above the
+# sum of XOR_MILK_BEVERAGE_STATISTICS
+STATISTIC_COFFEE_WITH_MILK = -3001
+
 # Coffee Link wakes these machines with 0x82 instead of AppControl
 # (0x84), which they ignore. Captured from the app on a PrimaDonna ELITE
 # 650.55.MS (issue #189); the machine answers with a 0x70 monitor frame

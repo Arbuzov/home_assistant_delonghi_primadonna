@@ -26,7 +26,8 @@ sys.path.append(
 from delonghi_primadonna.const import (  # noqa: E402
     BYTES_LOAD_SWITCHES, BYTES_POWER, BYTES_STATISTICS_COMMAND,
     BYTES_SWITCH_COMMAND, CHECKSUM_CRC16, CHECKSUM_XOR, DEBUG, DEVICE_STATUS,
-    MACHINE_STATUS, STATISTIC_MILK_CLEANING, XOR_STATUS_PROBE)
+    MACHINE_STATUS, STATISTIC_COFFEE_WITH_MILK, STATISTIC_MILK_CLEANING,
+    XOR_STATUS_PROBE)
 from delonghi_primadonna.device import (  # noqa: E402
     DelongiPrimadonna, has_valid_xor_checksum, to_crc16_frame, to_xor_frame,
     xor_checksum)
@@ -399,7 +400,7 @@ async def test_statistics_match_the_machines_screen():
         await feed(device, [reply])
 
     assert device.statistics[-3077] == 318
-    assert device.statistics[-3003] == 4314
+    assert device.statistics[STATISTIC_COFFEE_WITH_MILK] == 4314
     assert device.statistics[STATISTIC_MILK_CLEANING] == 3879
     assert device.statistics[105] == 16
     assert device.statistics[10106] == 1613.0
