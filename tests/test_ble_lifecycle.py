@@ -87,6 +87,11 @@ class FakeConnectClient:
         self.notify_release = asyncio.Event()
         self.start_notify_calls = 0
         self.disconnect_calls = 0
+        self.writes = []
+
+    async def write_gatt_char(self, _characteristic, message):
+        # The checksum probe sent after connecting; nothing answers it
+        self.writes.append(bytes(message))
 
     async def start_notify(self, _characteristic, _callback):
         self.start_notify_calls += 1

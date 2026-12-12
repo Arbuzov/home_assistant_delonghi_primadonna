@@ -12,7 +12,7 @@ import time
 import uuid
 from binascii import crc_hqx, hexlify
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import IntFlag
 
 from bleak.exc import BleakDBusError, BleakError
@@ -25,10 +25,11 @@ from homeassistant.core import HomeAssistant
 from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     BASE_COMMAND, BEVERAGE_NONE, BYTES_AUTOPOWEROFF_COMMAND,
                     BYTES_LOAD_PROFILES, BYTES_LOAD_SWITCHES, BYTES_POWER,
-                    BYTES_POWER_OFF, BYTES_STATISTICS_COMMAND,
-                    BYTES_SWITCH_COMMAND, BYTES_TIME_COMMAND,
-                    BYTES_WATER_HARDNESS_COMMAND,
-                    BYTES_WATER_TEMPERATURE_COMMAND, COFFE_OFF, COFFE_ON,
+                    BYTES_POWER_OFF, BYTES_POWER_ON_XOR,
+                    BYTES_STATISTICS_COMMAND, BYTES_SWITCH_COMMAND,
+                    BYTES_TIME_COMMAND, BYTES_WATER_HARDNESS_COMMAND,
+                    BYTES_WATER_TEMPERATURE_COMMAND, CHECKSUM_CRC16,
+                    CHECKSUM_XOR, COFFE_OFF, COFFE_ON,
                     COFFEE_GROUNDS_CONTAINER_CLEAN,
                     COFFEE_GROUNDS_CONTAINER_DETACHED,
                     COFFEE_GROUNDS_CONTAINER_FULL, COMMAND_NAMES,
@@ -37,10 +38,19 @@ from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     DEVICE_TURNOFF, DOMAIN, DOPPIO_OFF, DOPPIO_ON,
                     ESPRESSO2_OFF, ESPRESSO2_ON, ESPRESSO_OFF, ESPRESSO_ON,
                     HOTWATER_OFF, HOTWATER_ON, LONG_OFF, LONG_ON,
-                    MACHINE_STATUS, NAME_CHARACTERISTIC, NOZZLE_STATE,
-                    PARAM_SWITCHES, START_COFFEE, STEAM_OFF, STEAM_ON,
-                    SWITCH_BIT_CUP_LIGHT, SWITCH_BIT_ENERGY_SAVE,
-                    SWITCH_BIT_SOUNDS, WATER_SHORTAGE, WATER_TANK_DETACHED)
+                    MACHINE_STATUS, MONITOR_LONG_ALARMS_INDEX,
+                    MONITOR_LONG_CADDY_SWITCH, MONITOR_LONG_IGNORED_SWITCHES,
+                    MONITOR_LONG_MIN_LENGTH, MONITOR_LONG_PROGRESS_INDEX,
+                    MONITOR_LONG_STATUS_INDEX, MONITOR_LONG_SWITCHES_INDEX,
+                    NAME_CHARACTERISTIC, NOZZLE_STATE, PARAM_SWITCHES,
+                    START_COFFEE, STATISTIC_COFFEE_WITH_MILK,
+                    STATISTIC_MILK_CLEANING, STATISTICS_CONTIGUOUS, STEAM_OFF,
+                    STEAM_ON, SWITCH_BIT_CUP_LIGHT, SWITCH_BIT_ENERGY_SAVE,
+                    SWITCH_BIT_SOUNDS, WATER_SHORTAGE, WATER_TANK_DETACHED,
+                    XOR_CHECKSUM_SEED, XOR_CLOCK_HOUR_PARAM,
+                    XOR_CLOCK_MINUTE_PARAM, XOR_COFFEE_STATISTICS,
+                    XOR_MILK_BEVERAGE_STATISTICS, XOR_MILK_CLEANING_STATISTIC,
+                    XOR_STATISTICS_REQUESTS, XOR_STATUS_PROBE)
 from .machine_switch import MachineSwitch, parse_switches
 from .model import get_machine_model
 
@@ -69,6 +79,59 @@ class DeviceNotVisible(BleakError):
 
 
 START_BYTE = 0xD0
+# Seconds to wait for a reply to XOR_STATUS_PROBE after connecting.
+CHECKSUM_PROBE_TIMEOUT = 3
+# While the checksum is unknown, probe again at most this often (seconds)
+CHECKSUM_REPROBE_INTERVAL = 60
+# Monitor frame machine state of a turned off machine
+MACHINE_STATE_OFF = 0
+PROFILE_REPLY_TIMEOUT = 5
+
+
+def xor_checksum(data) -> int:
+    """One-byte checksum: XOR of every byte, XORed with 0x55."""
+    value = XOR_CHECKSUM_SEED
+    for byte in data:
+        value ^= byte
+    return value
+
+
+def has_valid_xor_checksum(packet: bytes) -> bool:
+    """Whether a frame ends with a valid one-byte checksum."""
+    return len(packet) >= 3 and xor_checksum(packet[:-1]) == packet[-1]
+
+
+def sign_crc16(message) -> bytearray:
+    """Return a CRC-16 layout frame with its last two bytes signed."""
+    frame = bytearray(message)
+    crc = crc_hqx(frame[:-2], 0x1D0F)
+    frame[-2:] = crc.to_bytes(2, byteorder='big')
+    return frame
+
+
+def to_xor_frame(message) -> bytearray:
+    """Convert a CRC-16 layout command to the one-byte checksum layout.
+
+    The CRC takes two bytes and the one-byte checksum one, so the frame
+    loses a byte and its length byte goes down by one.
+    """
+    frame = bytearray(message[:-1])
+    frame[1] -= 1
+    frame[-1] = xor_checksum(frame[:-1])
+    return frame
+
+
+def to_crc16_frame(packet: bytes) -> bytes:
+    """Convert a one-byte checksum reply to the CRC-16 layout.
+
+    Everything that reads replies (byte offsets, length checks, the CRC
+    trailer) was written for the CRC-16 layout, so a reply is converted
+    once, when it arrives, instead of teaching every parser both layouts.
+    """
+    frame = bytearray(packet[:-1])
+    frame[1] += 1
+    frame.extend(b'\x00\x00')
+    return bytes(sign_crc16(frame))
 
 
 @dataclass
@@ -89,6 +152,12 @@ def describe_command(message) -> str:
     return COMMAND_NAMES.get(message[2], f'0x{message[2]:02x}')
 
 
+def long_frame_switches(data: bytes) -> int:
+    """Switch bits of a 27-byte monitor frame, in the short frame's order."""
+    i = MONITOR_LONG_SWITCHES_INDEX
+    return (data[i] + (data[i + 1] << 8)) & ~MONITOR_LONG_IGNORED_SWITCHES
+
+
 def parse_monitor_data(data: bytes) -> MonitorData | None:
     """Parse Monitor Data packet (v1 0x70 or v2 0x75)"""
     if len(data) < 3:
@@ -104,7 +173,26 @@ def parse_monitor_data(data: bytes) -> MonitorData | None:
     nozzle_state = -1
     percentage = 0
 
-    if answer_id == 0x75:  # MonitorDataV2
+    if answer_id == 0x75 and len(data) >= MONITOR_LONG_MIN_LENGTH:
+        # 27-byte frame (one-byte checksum machines, issue #189); see
+        # MONITOR_LONG_* in const.py. Reading it as the short frame showed
+        # these machines as "descaling" whenever they were on.
+        status = data[MONITOR_LONG_STATUS_INDEX]
+        # The phase of the running program: 7 then 11 while a flat white
+        # poured its milk, with the state still "ready"
+        sub_status = data[MONITOR_LONG_STATUS_INDEX + 1]
+        i = MONITOR_LONG_SWITCHES_INDEX
+        if (data[i] + (data[i + 1] << 8)) & MONITOR_LONG_CADDY_SWITCH:
+            # Byte 4 stays 0 on these machines: the caddy is a switch bit
+            nozzle_state = 3 if status == 12 else 2
+        else:
+            nozzle_state = 0
+        percentage = data[MONITOR_LONG_PROGRESS_INDEX]
+        switches = long_frame_switches(data)
+        i = MONITOR_LONG_ALARMS_INDEX
+        alarms = data[i] + (data[i + 1] << 8)
+
+    elif answer_id == 0x75:  # MonitorDataV2
         if len(data) < 14:
             return None
         # Switches: Bytes 5, 6 (Little Endian)
@@ -359,6 +447,15 @@ class DelongiPrimadonna:
         self.last_time_sync = 0.0
         self._lock = asyncio.Lock()
         self._rx_buffer = bytearray()
+        # Which frame checksum the machine uses (CHECKSUM_CRC16 or
+        # CHECKSUM_XOR); None until a valid reply has shown it. Commands
+        # go out as CRC-16 until then.
+        self.checksum_mode: str | None = None
+        self._checksum_event: asyncio.Event | None = None
+        self._last_probe = 0.0
+        # The frame as received, while _handle_data runs on its CRC-16
+        # layout copy (one-byte checksum machines)
+        self._wire_packet: bytes | None = None
         self._response_event = None
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
@@ -395,6 +492,15 @@ class DelongiPrimadonna:
         self.active_profile_id: int | None = None
         self.profiles = list(self._profiles.values())
         self._profiles_loaded = False
+        # First profile of the last profile-names request (0xA4)
+        self._profile_request_start = 1
+        # Set when a profile-names reply arrives (split requests only)
+        self._profile_reply: asyncio.Event | None = None
+        self._profile_lock = asyncio.Lock()
+        # Machine state from the last monitor frame (0 = turned off)
+        self.machine_state: int | None = None
+        # Clock writes are two commands on one-byte checksum machines
+        self._clock_lock = asyncio.Lock()
 
         # Build dynamic beverage list from machine recipes
         # name -> {id, coffee_qty, milk_qty}
@@ -558,6 +664,14 @@ class DelongiPrimadonna:
     async def _connect(self):
         """Connect to the device."""
         if self._client is not None and self._client.is_connected:
+            if (
+                self.checksum_mode is None
+                and time.monotonic() - self._last_probe
+                > CHECKSUM_REPROBE_INTERVAL
+            ):
+                # A lost probe reply must not leave a one-byte machine on
+                # CRC-16 for as long as it stays connected
+                await self._detect_checksum(self._client)
             return
 
         self._client = None
@@ -592,6 +706,8 @@ class DelongiPrimadonna:
                     timeout=10,
                 )
                 self.connected = True
+                if self.checksum_mode is None:
+                    await self._detect_checksum(client)
             except asyncio.CancelledError:
                 try:
                     await asyncio.wait_for(client.disconnect(), timeout=5)
@@ -622,6 +738,52 @@ class DelongiPrimadonna:
             raise
         finally:
             self._connecting = False
+
+    async def _detect_checksum(self, client) -> None:
+        """Find out whether the machine uses the one-byte checksum.
+
+        Sends a status poll in the one-byte format. A machine that uses
+        CRC-16 drops it, as it drops any frame with a checksum it does not
+        accept, so the only cost there is one unanswered write. The mode is
+        set by _process_raw_data when a valid reply arrives; without one it
+        stays unknown, commands keep going out as CRC-16 and the probe is
+        repeated on the next connection.
+        """
+        self._checksum_event = asyncio.Event()
+        self._last_probe = time.monotonic()
+        try:
+            await client.write_gatt_char(
+                CONTROLL_CHARACTERISTIC, bytearray(XOR_STATUS_PROBE)
+            )
+            await asyncio.wait_for(
+                self._checksum_event.wait(), CHECKSUM_PROBE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            _LOGGER.debug(
+                'No reply to the one-byte checksum probe, using CRC-16'
+            )
+        except BleakError as error:
+            _LOGGER.debug('Checksum probe failed: %s', error)
+        finally:
+            self._checksum_event = None
+
+    def _set_checksum_mode(self, mode: str) -> None:
+        """Remember the machine's checksum, logging the first finding."""
+        if self.checksum_mode != mode:
+            _LOGGER.info(
+                '%s uses %s frame checksums',
+                self.mac,
+                'one-byte' if mode == CHECKSUM_XOR else 'CRC-16',
+            )
+        self.checksum_mode = mode
+        if self._checksum_event is not None:
+            self._checksum_event.set()
+
+    def _to_wire(self, message) -> bytearray:
+        """Sign a CRC-16 layout command in the machine's own format."""
+        if self.checksum_mode == CHECKSUM_XOR:
+            return to_xor_frame(message)
+        return sign_crc16(message)
 
     def _make_switch_command(self):
         """Make hex command.
@@ -749,7 +911,25 @@ class DelongiPrimadonna:
 
             packet = bytes(self._rx_buffer[:msg_len])
 
-            if not self._has_valid_crc(packet):
+            if self._has_valid_crc(packet):
+                self._set_checksum_mode(CHECKSUM_CRC16)
+            elif (
+                (
+                    self.checksum_mode == CHECKSUM_XOR
+                    or (
+                        self.checksum_mode is None
+                        and self._checksum_event is not None
+                    )
+                )
+                and has_valid_xor_checksum(packet)
+            ):
+                # The one-byte mode is only taken from a reply to the probe:
+                # a corrupt CRC-16 frame passes the one-byte check one time
+                # in 256, and must not switch a CRC-16 machine over.
+                self._set_checksum_mode(CHECKSUM_XOR)
+                self._wire_packet = packet
+                packet = to_crc16_frame(packet)
+            else:
                 _LOGGER.debug(
                     "Discarding invalid BLE frame candidate: %s",
                     hexlify(packet, " "),
@@ -758,15 +938,19 @@ class DelongiPrimadonna:
                 continue
 
             del self._rx_buffer[:msg_len]
-            await self._handle_data(sender, packet)
+            try:
+                await self._handle_data(sender, packet)
+            finally:
+                self._wire_packet = None
 
     async def _handle_data(self, sender, value):
         """Handle notifications from the device."""
         answer_id = value[2] if len(value) > 2 else None
         expected_statistics_start = self._expected_statistics_start
+        is_statistics = answer_id in (0xA2, STATISTICS_CONTIGUOUS)
         response_start = (
             ((value[4] << 8) | value[5])
-            if answer_id == 0xA2 and len(value) >= 12
+            if is_statistics and len(value) >= 12
             else None
         )
         statistics_response_matches = (
@@ -779,6 +963,12 @@ class DelongiPrimadonna:
             monitor_data = parse_monitor_data(value)
             if monitor_data:
                 self._handle_monitor_data(monitor_data, answer_id, value)
+        elif answer_id == 0xA4 and (
+            self.checksum_mode == CHECKSUM_XOR and self._profile_reply is None
+        ):
+            # Split requests: a reply with no request waiting may belong to
+            # an earlier, timed-out batch, so it cannot be placed
+            _LOGGER.debug('Ignoring a profile names reply nobody waits for')
         elif answer_id == 0xA4:
             parsed = {}
             try:
@@ -789,6 +979,8 @@ class DelongiPrimadonna:
                 _LOGGER.warning("Failed to parse profile response: %s", err)
             if parsed:
                 self._profiles.update(parsed)
+            if self._profile_reply is not None:
+                self._profile_reply.set()
             _LOGGER.debug(
                 "Available profiles: %s",
                 self._profiles
@@ -805,9 +997,12 @@ class DelongiPrimadonna:
             )
             if profile_id is not None and status == 0:
                 self.active_profile_id = profile_id
-        elif answer_id == 0xA2:
+        elif is_statistics:
             if statistics_response_matches:
-                await self._parse_statistics(value)
+                if answer_id == STATISTICS_CONTIGUOUS:
+                    self._parse_contiguous_statistics(value)
+                else:
+                    await self._parse_statistics(value)
             else:
                 _LOGGER.debug(
                     "Ignoring unexpected statistics response: "
@@ -825,12 +1020,16 @@ class DelongiPrimadonna:
             response_matches = (
                 statistics_response_matches
                 if expected_statistics_start is not None
-                else answer_id != 0xA2
+                else not is_statistics
             )
             if response_matches:
                 self._response_event.set()
 
-        hex_value = hexlify(value, ' ')
+        # Log and report the frame as the machine sent it
+        received = (
+            self._wire_packet if self._wire_packet is not None else value
+        )
+        hex_value = hexlify(received, ' ')
 
         if self._device_status != hex_value:
             _LOGGER.info(
@@ -838,7 +1037,7 @@ class DelongiPrimadonna:
                 hex_value,
                 sender
             )
-            await self._event_trigger(value)
+            await self._event_trigger(received)
 
         self._device_status = hex_value
 
@@ -872,6 +1071,7 @@ class DelongiPrimadonna:
 
         # Alarm bitmask — feeds the Descale binary sensor (bit 2)
         self.service = monitor_data.alarms
+        self.machine_state = monitor_data.status
 
         # Display status: show first active alarm, or machine state
         if monitor_data.alarms > 0:
@@ -886,7 +1086,12 @@ class DelongiPrimadonna:
             )
 
         # Active switches (v2 only; v1 uses different byte offsets)
-        if answer_id == 0x75:
+        if answer_id == 0x75 and len(raw_packet) >= MONITOR_LONG_MIN_LENGTH:
+            # Same bits as the short frame's bytes 5-6
+            mask = monitor_data.switches
+            self.active_switches = parse_switches(
+                bytes(5) + bytes([mask & 0xFF, mask >> 8]))
+        elif answer_id == 0x75:
             self.active_switches = parse_switches(raw_packet)
 
     def _parse_profile_response(
@@ -904,7 +1109,10 @@ class DelongiPrimadonna:
         NAME_OFFSET = 1
         NAME_HEADER = 4
         idx = NAME_HEADER
-        for profile_index in range(1, self._n_profiles + 1):
+        # The reply does not say which profiles it holds: they start at
+        # the first one the request asked for.
+        first = self._profile_request_start
+        for profile_index in range(first, self._n_profiles + 1):
             if idx + NAME_SIZE > len(b):
                 break
             raw = b[idx:idx + NAME_SIZE]
@@ -926,6 +1134,7 @@ class DelongiPrimadonna:
 
     async def power_on(self) -> None:
         """Turn the device on."""
+        # send_command swaps in BYTES_POWER_ON_XOR where the machine needs it
         await self.send_command(BYTES_POWER)
 
     async def power_off(self) -> None:
@@ -1026,7 +1235,7 @@ class DelongiPrimadonna:
                     )
                     self.hostname = self.name or DEFAULT_DEVICE_NAME
                 await self._client.write_gatt_char(
-                    uuid.UUID(CONTROLL_CHARACTERISTIC), bytearray(DEBUG)
+                    uuid.UUID(CONTROLL_CHARACTERISTIC), self._to_wire(DEBUG)
                 )
                 self.connected = True
             except BleakDBusError as error:
@@ -1047,21 +1256,113 @@ class DelongiPrimadonna:
                 self.connected = False
                 raise
 
+        if (
+            self.checksum_mode == CHECKSUM_XOR
+            and self.machine_state == MACHINE_STATE_OFF
+        ):
+            # These machines answer no profile names while turned off:
+            # asked every poll, each request timed out with a warning
+            return
         if self.connected and not self._profiles_loaded:
-            command = BYTES_LOAD_PROFILES.copy()
-            command[5] = self._n_profiles
-            await self.send_command(command)
+            async with self._profile_lock:
+                if not self._profiles_loaded:
+                    # Retried on the next call when incomplete
+                    self._profiles_loaded = await self._load_profile_names()
             # Default to first profile until the user switches
             if self.active_profile_id is None:
                 self.active_profile_id = 1
-            self._profiles_loaded = True
+
+    async def _load_profile_names(self) -> bool:
+        """Request the profile names (0xA4); False if left incomplete.
+
+        One request covers every profile, except on machines with the
+        one-byte checksum: through an ESPHome proxy part of that 131-byte
+        reply went missing, so ask three profiles at a time, as Coffee
+        Link does on those machines.
+        """
+        step = (
+            3 if self.checksum_mode == CHECKSUM_XOR else self._n_profiles
+        )
+        for first in range(1, self._n_profiles + 1, step):
+            command = BYTES_LOAD_PROFILES.copy()
+            command[4] = first
+            command[5] = min(first + step - 1, self._n_profiles)
+            self._profile_request_start = first
+            if step == self._n_profiles:
+                await self.send_command(command)
+                continue
+            # The reply does not say which profiles it holds, and any
+            # status frame ends send_command's wait: hold the next request
+            # until this one is answered.
+            self._profile_reply = asyncio.Event()
+            try:
+                await self.send_command(command)
+                await asyncio.wait_for(
+                    self._profile_reply.wait(), PROFILE_REPLY_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                # Stop here: a late reply to this batch must not be taken
+                # for the next one's
+                _LOGGER.debug('No profile names for %d onwards', first)
+                return False
+            finally:
+                self._profile_reply = None
+        return True
+
+    async def _ensure_checksum_mode(self) -> None:
+        """Connect first if the machine's checksum is not known yet.
+
+        For callers that pick a machine-specific path before sending.
+        """
+        if self.checksum_mode is not None:
+            return
+        async with self._lock:
+            try:
+                await self._connect()
+            except Exception as error:  # noqa: BLE001
+                # send_command reports and retries connection problems
+                _LOGGER.debug('Could not connect yet: %s', error)
 
     async def set_time(self, dt: datetime) -> None:
         """Set device clock from provided datetime."""
+        await self._ensure_checksum_mode()
+        if self.checksum_mode == CHECKSUM_XOR:
+            # The clock is two settings on these machines (issue #189).
+            # They take no seconds, so write the next whole minute as it
+            # starts: written mid-minute, the clock ran up to a minute slow.
+            # One sync at a time, so two cannot mix hours and minutes.
+            async with self._clock_lock:
+                target = (dt + timedelta(minutes=1)).replace(
+                    second=0, microsecond=0)
+                await asyncio.sleep((target - dt).total_seconds())
+                if not await self._write_setting(
+                    XOR_CLOCK_HOUR_PARAM, target.hour
+                ):
+                    _LOGGER.warning(
+                        'Clock not set: the machine did not answer')
+                    return
+                if not await self._write_setting(
+                    XOR_CLOCK_MINUTE_PARAM, target.minute
+                ):
+                    _LOGGER.warning(
+                        'Clock half set: the hour was written, the minute '
+                        'was not answered')
+            return
         packet = BYTES_TIME_COMMAND.copy()
         packet[4] = dt.hour & 0xFF
         packet[5] = dt.minute & 0xFF
         await self.send_command(packet)
+
+    async def _write_setting(self, param: int, value: int) -> bool:
+        """Write a one-byte setting (0x90), as Coffee Link does.
+
+        False when nothing came back; True is not a proof of acceptance
+        (see send_command).
+        """
+        packet = BYTES_SWITCH_COMMAND.copy()
+        packet[5] = param
+        packet[9] = value & 0xFF
+        return await self.send_command(packet)
 
     def profile_name(self, profile_id: int | None) -> str | None:
         """Return the name for a profile id, or None if unknown."""
@@ -1123,19 +1424,31 @@ class DelongiPrimadonna:
                 written = 0
                 try:
                     await self._connect()
-                    crc = crc_hqx(bytearray(message_to_send[:-2]), 0x1D0F)
-                    crc_bytes = crc.to_bytes(2, byteorder='big')
-                    message_to_send[-2] = crc_bytes[0]
-                    message_to_send[-1] = crc_bytes[1]
+                    if (
+                        self.checksum_mode == CHECKSUM_XOR
+                        and len(message_to_send) > 2
+                        and message_to_send[2] == 0xA2
+                    ):
+                        # These machines only answer the contiguous form
+                        message_to_send[2] = STATISTICS_CONTIGUOUS
+                    if (
+                        self.checksum_mode == CHECKSUM_XOR
+                        and list(message_to_send) == BYTES_POWER
+                    ):
+                        # These machines ignore AppControl power-on
+                        message_to_send = list(BYTES_POWER_ON_XOR)
+                    wire = self._to_wire(message_to_send)
                     _LOGGER.info(
                         'Send command: %s',
-                        hexlify(bytearray(message_to_send), " ")
+                        hexlify(wire, " ")
                     )
 
                     self._response_event = asyncio.Event()
                     if (
                         len(message_to_send) > 5
-                        and message_to_send[2] == 0xA2
+                        and message_to_send[2] in (
+                            0xA2, STATISTICS_CONTIGUOUS
+                        )
                     ):
                         self._expected_statistics_start = (
                             message_to_send[4] << 8
@@ -1149,7 +1462,7 @@ class DelongiPrimadonna:
                         # (ATT MTU 23). Coffee Link splits longer frames into
                         # 20-byte writes and the machine reassembles them by
                         # the frame's length byte, so do the same.
-                        data = bytearray(message_to_send)
+                        data = wire
                         step = MAX_WRITE_LENGTH
                         try:
                             for start in range(0, len(data), step):
@@ -1179,7 +1492,7 @@ class DelongiPrimadonna:
                                 'Timeout waiting for a reply to the %s '
                                 'command: %s',
                                 describe_command(message_to_send),
-                                hexlify(bytearray(message_to_send), " ")
+                                hexlify(wire, " ")
                             )
                     finally:
                         self._response_event = None
@@ -1266,6 +1579,39 @@ class DelongiPrimadonna:
             )
             current_offset += 6
 
+        self._update_derived_statistics()
+
+    def _parse_contiguous_statistics(self, data: bytes) -> None:
+        """Parse a 0xA1 statistics reply.
+
+        Layout (CRC-16 layout, see to_crc16_frame): d0 <len> a1 <bank>
+        <start hi> <start lo>, then one 4-byte big-endian value for each
+        parameter from start onwards, then the CRC.
+        """
+        if len(data) < 12:
+            return
+        _LOGGER.debug(
+            "Statistics Parser. Raw: %s", hexlify(data, " ").decode('utf-8')
+        )
+        pid = (data[4] << 8) | data[5]
+        for offset in range(6, len(data) - 2 - 3, 4):
+            self.statistics[pid] = int.from_bytes(
+                data[offset:offset + 4], byteorder='big'
+            )
+            pid += 1
+        self._update_derived_statistics()
+
+    def _update_derived_statistics(self) -> None:
+        """Recalculate the statistics combined from several counters."""
+        if self.checksum_mode == CHECKSUM_XOR:
+            self._update_xor_statistics()
+            return
+        if 111 in self.statistics:
+            self.statistics[STATISTIC_MILK_CLEANING] = self.statistics[111]
+        if 3001 in self.statistics:
+            self.statistics[STATISTIC_COFFEE_WITH_MILK] = (
+                self.statistics[3001])
+
         # Calculate combined values for total coffee
         if 3000 in self.statistics or 3077 in self.statistics:
             total = self.statistics.get(3000, 0) + self.statistics.get(3077, 0)
@@ -1282,6 +1628,21 @@ class DelongiPrimadonna:
             water_ml = self.statistics.get(106, 0)
             self.statistics[10106] = round(water_ml / 2000.0, 2)
 
+    def _update_xor_statistics(self) -> None:
+        """Derived statistics on one-byte checksum machines (#189)."""
+        stats = self.statistics
+        if XOR_MILK_CLEANING_STATISTIC in stats:
+            stats[STATISTIC_MILK_CLEANING] = stats[
+                XOR_MILK_CLEANING_STATISTIC]
+        # Totals only once every counter in them has been read
+        if all(i in stats for i in XOR_COFFEE_STATISTICS):
+            stats[-3077] = sum(stats[i] for i in XOR_COFFEE_STATISTICS)
+        if all(i in stats for i in XOR_MILK_BEVERAGE_STATISTICS):
+            stats[STATISTIC_COFFEE_WITH_MILK] = sum(
+                stats[i] for i in XOR_MILK_BEVERAGE_STATISTICS)
+        if 106 in stats:
+            stats[10106] = round(stats[106] / 2000.0, 2)
+
     async def update_statistics(self) -> None:
         """Update statistics with throttling."""
         # Prevent concurrent updates from multiple sensors
@@ -1296,6 +1657,15 @@ class DelongiPrimadonna:
                 return
 
             self._last_stats_request = current_time
+            # The counters to read depend on the machine
+            await self._ensure_checksum_mode()
+            if self.checksum_mode == CHECKSUM_XOR:
+                for start, count in XOR_STATISTICS_REQUESTS:
+                    if not await self.get_statistics(start, count):
+                        return
+                    await asyncio.sleep(0.3)
+                return
+
             # Start sparse statistics sequence at parameter 100
             if not await self.get_statistics(100, 10):
                 return

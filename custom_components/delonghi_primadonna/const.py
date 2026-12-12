@@ -129,9 +129,11 @@ Command bytes
 COMMAND_NAMES = {
     0x75: 'status poll',
     0x83: 'beverage',
+    0x82: 'power on',
     0x84: 'power',
     0x90: 'write setting',
     0x95: 'read setting',
+    0xA1: 'statistics',
     0xA2: 'statistics',
     0xA4: 'profile names',
     0xA9: 'profile selection',
@@ -232,6 +234,79 @@ BYTES_STATISTICS_COMMAND = [
     0x0d, 0x08, 0xa2, 0x0f, 0x00, 0x64,
     0x0a, 0x00, 0x00
 ]
+# Statistics request answered by machines with the one-byte checksum
+# (see CHECKSUM_XOR): same arguments, but the reply carries the values of
+# consecutive parameters instead of [ID, value] pairs. These machines do
+# not answer 0xA2 at all (PrimaDonna ELITE 650.55.MS, issue #189).
+STATISTICS_CONTIGUOUS = 0xA1
+
+# Statistics on one-byte checksum machines (PrimaDonna ELITE 650.55.MS,
+# issue #189), matched against the totals the machine shows on its own
+# statistics screen. The beverage counters 3000-3080 read 0 there; the
+# per-beverage counters sit at 158-181 instead, and the machine's
+# "coffee only" and "with milk" totals are the sums of these two runs.
+# The milk cleaning count is 115 (111 holds another counter).
+XOR_STATISTICS_REQUESTS = ((100, 10), (110, 10), (158, 10), (168, 10),
+                           (178, 4))
+XOR_COFFEE_STATISTICS = range(158, 167)
+XOR_MILK_BEVERAGE_STATISTICS = range(167, 182)
+XOR_MILK_CLEANING_STATISTIC = 115
+
+# The clock of these machines is two settings, read and written like the
+# others (0x95 / 0x90): hour at 0x5f and minute at 0x60. They do not answer
+# the clock command (0xE2), which Coffee Link also sends them in vain.
+# Found by reading both before and after setting the clock on the machine.
+XOR_CLOCK_HOUR_PARAM = 0x5F
+XOR_CLOCK_MINUTE_PARAM = 0x60
+
+# Key of the milk cleaning count in DelongiPrimadonna.statistics, filled
+# from the counter the machine uses (111, or 115 on the machines above)
+STATISTIC_MILK_CLEANING = -111
+
+# Key of the coffee with milk total: 3001, or on the machines above the
+# sum of XOR_MILK_BEVERAGE_STATISTICS
+STATISTIC_COFFEE_WITH_MILK = -3001
+
+# Coffee Link wakes these machines with 0x82 instead of AppControl
+# (0x84), which they ignore. Captured from the app on a PrimaDonna ELITE
+# 650.55.MS (issue #189); the machine answers with a 0x70 monitor frame
+# and starts warming up a few seconds later.
+BYTES_POWER_ON_XOR = [
+    0x0d, 0x0c, 0x82, 0x0f, 0x28, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+# These machines answer the monitor request (0x75) with a 27-byte frame
+# (length byte 0x1a; 0x1b in the CRC-16 layout) instead of the usual 19.
+# The machine state is at byte 19: 0 in standby, 1 while turning on and
+# 7 when ready, matching MACHINE_STATUS. Bytes 9-10 hold the switch bits
+# of the short frame's bytes 5-6 (0x10 water tank absent, 0x40 water level
+# low, seen while emptying and refilling the tank) and bytes 11-12 the
+# alarm bits (bit 0 empty water tank). Bit 0x04 of byte 9 is set whenever
+# the machine is on, so it is not read as a switch.
+MONITOR_LONG_MIN_LENGTH = 27
+MONITOR_LONG_STATUS_INDEX = 19
+MONITOR_LONG_SWITCHES_INDEX = 9
+MONITOR_LONG_ALARMS_INDEX = 11
+MONITOR_LONG_IGNORED_SWITCHES = 0x0004
+# Milk caddy attached (bytes 9-10 bit 0x0100) and the dispensing progress
+# in per cent (byte 25), from a flat white made on a 650.55, 2026-12-12
+MONITOR_LONG_CADDY_SWITCH = 0x0100
+MONITOR_LONG_PROGRESS_INDEX = 25
+
+# Frame checksums. Most machines end every frame with a CRC-16 (two
+# bytes); some, such as the PrimaDonna ELITE 650.55.MS in issue #189,
+# end it with one byte: the XOR of every earlier byte, XORed with 0x55.
+# The length byte counts the same way in both (frame length - 1), so a
+# one-byte frame is one byte shorter. Such a machine silently drops a
+# frame with the other checksum. Commands below are written in the
+# CRC-16 layout and converted on the way out; see device.py.
+CHECKSUM_CRC16 = 'crc16'
+CHECKSUM_XOR = 'xor'
+XOR_CHECKSUM_SEED = 0x55
+# Status poll in the one-byte format, sent once after connecting to find
+# out which checksum the machine uses.
+XOR_STATUS_PROBE = [0x0d, 0x04, 0x75, 0x0f, 0x26]
 
 # Commands that load user profiles from the device. They must be
 # executed once after the first successful connection. The CRC
