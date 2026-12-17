@@ -165,9 +165,14 @@ STANDBY_VERIFIED_PRODUCT_CODES = (
     # PrimaDonna S 510.55 - reported by the author of #222. These five all
     # carry type ECAM 510.55.M. A sixth entry, '0132215355', shares the
     # display name but its type is ECAM516.45.MB, a different machine, so
-    # it is deliberately left out.
+    # it does not ride along on this report - it has its own entry below.
     '0132215311', '0132215322', '0132215329',
     '0132215331', '0132215339',
+    # PrimaDonna S - ECAM516.45.MB. Shares the 510.55 display name but is a
+    # distinct type, so it was left out above until tested on its own.
+    # Verified by an owner: sending BYTES_POWER_OFF through the Debug Input
+    # entity put the machine into standby (BLE-only machine, ESPHome proxy).
+    '0132215355',
     # PrimaDonna ELITE 650.85 - confirmed in #222 for an ECAM650.85.MS.
     # MachinesModels.json also carries a '650.85.MS' entry under product
     # code '71234567', which is plainly a placeholder rather than a real
