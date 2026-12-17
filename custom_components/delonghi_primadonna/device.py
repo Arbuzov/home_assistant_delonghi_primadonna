@@ -86,6 +86,11 @@ CHECKSUM_REPROBE_INTERVAL = 60
 # Monitor frame machine state of a turned off machine
 MACHINE_STATE_OFF = 0
 PROFILE_REPLY_TIMEOUT = 5
+# Layout of a profile names reply (0xA4), as _parse_profile_response reads
+# it: a 4-byte header, then a 20-byte name and one more byte per profile
+PROFILE_NAMES_HEADER = 4
+PROFILE_NAME_SIZE = 20
+PROFILE_NAME_STRIDE = 21
 
 
 def xor_checksum(data) -> int:
@@ -99,6 +104,20 @@ def xor_checksum(data) -> int:
 def has_valid_xor_checksum(packet: bytes) -> bool:
     """Whether a frame ends with a valid one-byte checksum."""
     return len(packet) >= 3 and xor_checksum(packet[:-1]) == packet[-1]
+
+
+def is_xor_status_reply(packet: bytes) -> bool:
+    """Whether a frame is the reply XOR_STATUS_PROBE asks for.
+
+    A one-byte checksum machine answers it with a 27-byte status frame
+    (0x75). Nothing else proves the one-byte mode: any frame passes the
+    one-byte check one time in 256.
+    """
+    return (
+        len(packet) >= MONITOR_LONG_MIN_LENGTH
+        and packet[2] == 0x75
+        and has_valid_xor_checksum(packet)
+    )
 
 
 def sign_crc16(message) -> bytearray:
@@ -362,6 +381,21 @@ def _is_beverage_start(frame) -> bool:
     )
 
 
+# Power-on of one-byte checksum machines (BYTES_POWER_ON_XOR)
+POWER_ON_XOR = 0x82
+
+
+def _is_unsafe_to_repeat(frame) -> bool:
+    """Whether a frame must not be sent again after a failed write.
+
+    A beverage start, and the power-on of one-byte checksum machines:
+    nothing shows that the machine takes it twice without harm.
+    """
+    return _is_beverage_start(frame) or (
+        len(frame) > 2 and frame[2] == POWER_ON_XOR
+    )
+
+
 def _build_start_command(recipe_id: int, coffee_qty: int = 0,
                          milk_qty: int = 0) -> list[int]:
     """Build a generic start command for a recipe.
@@ -458,6 +492,8 @@ class DelongiPrimadonna:
         self._wire_packet: bytes | None = None
         self._response_event = None
         self._expected_statistics_start: int | None = None
+        # Values asked for by the pending statistics request
+        self._expected_statistics_count: int | None = None
         self._last_response: bytes | None = None
         self.statistics: dict[int, int | float] = {}
         self._last_stats_request = 0.0
@@ -494,8 +530,12 @@ class DelongiPrimadonna:
         self._profiles_loaded = False
         # First profile of the last profile-names request (0xA4)
         self._profile_request_start = 1
-        # Set when a profile-names reply arrives (split requests only)
+        # Last profile of the last profile-names request
+        self._profile_request_end = self._n_profiles
+        # Set when a profile-names reply arrives (split requests only), and
+        # whether that reply held every profile asked for
         self._profile_reply: asyncio.Event | None = None
+        self._profile_batch_complete = False
         self._profile_lock = asyncio.Lock()
         # Machine state from the last monitor frame (0 = turned off)
         self.machine_state: int | None = None
@@ -749,15 +789,19 @@ class DelongiPrimadonna:
         stays unknown, commands keep going out as CRC-16 and the probe is
         repeated on the next connection.
         """
-        self._checksum_event = asyncio.Event()
+        event = self._checksum_event = asyncio.Event()
         self._last_probe = time.monotonic()
-        try:
+
+        async def probe():
             await client.write_gatt_char(
                 CONTROLL_CHARACTERISTIC, bytearray(XOR_STATUS_PROBE)
             )
-            await asyncio.wait_for(
-                self._checksum_event.wait(), CHECKSUM_PROBE_TIMEOUT
-            )
+            await event.wait()
+
+        try:
+            # The write counts against the timeout too: a write that never
+            # completes must not hold the connection up
+            await asyncio.wait_for(probe(), CHECKSUM_PROBE_TIMEOUT)
         except asyncio.TimeoutError:
             _LOGGER.debug(
                 'No reply to the one-byte checksum probe, using CRC-16'
@@ -885,6 +929,26 @@ class DelongiPrimadonna:
         actual_crc = crc_hqx(packet[:-2], 0x1D0F)
         return actual_crc == expected_crc
 
+    def _frame_checksum(self, packet: bytes) -> str | None:
+        """The checksum a frame is read with, or None to discard it.
+
+        Once the machine's checksum is known, a frame is checked against
+        that one only: some frames pass both checks (a CRC-16 frame passes
+        the one-byte check one time in 256), and switching modes on one of
+        them would stop the machine's own frames from being read. Before
+        that, CRC-16 is taken from any valid frame, and the one-byte mode
+        only from the reply to the probe (is_xor_status_reply).
+        """
+        if self.checksum_mode == CHECKSUM_XOR:
+            return CHECKSUM_XOR if has_valid_xor_checksum(packet) else None
+        if self.checksum_mode == CHECKSUM_CRC16:
+            return CHECKSUM_CRC16 if self._has_valid_crc(packet) else None
+        if self._has_valid_crc(packet):
+            return CHECKSUM_CRC16
+        if self._checksum_event is not None and is_xor_status_reply(packet):
+            return CHECKSUM_XOR
+        return None
+
     async def _process_raw_data(self, sender, value):
         """Assemble incoming BLE packets and pass complete messages."""
         self._rx_buffer.extend(value)
@@ -911,31 +975,18 @@ class DelongiPrimadonna:
 
             packet = bytes(self._rx_buffer[:msg_len])
 
-            if self._has_valid_crc(packet):
-                self._set_checksum_mode(CHECKSUM_CRC16)
-            elif (
-                (
-                    self.checksum_mode == CHECKSUM_XOR
-                    or (
-                        self.checksum_mode is None
-                        and self._checksum_event is not None
-                    )
-                )
-                and has_valid_xor_checksum(packet)
-            ):
-                # The one-byte mode is only taken from a reply to the probe:
-                # a corrupt CRC-16 frame passes the one-byte check one time
-                # in 256, and must not switch a CRC-16 machine over.
-                self._set_checksum_mode(CHECKSUM_XOR)
-                self._wire_packet = packet
-                packet = to_crc16_frame(packet)
-            else:
+            mode = self._frame_checksum(packet)
+            if mode is None:
                 _LOGGER.debug(
                     "Discarding invalid BLE frame candidate: %s",
                     hexlify(packet, " "),
                 )
                 del self._rx_buffer[0]
                 continue
+            self._set_checksum_mode(mode)
+            if mode == CHECKSUM_XOR:
+                self._wire_packet = packet
+                packet = to_crc16_frame(packet)
 
             del self._rx_buffer[:msg_len]
             try:
@@ -953,11 +1004,22 @@ class DelongiPrimadonna:
             if is_statistics and len(value) >= 12
             else None
         )
-        statistics_response_matches = (
-            expected_statistics_start is not None
-            and response_start is not None
-            and response_start >= expected_statistics_start
-        )
+        if answer_id == STATISTICS_CONTIGUOUS:
+            # The values of consecutive parameters: the reply must start
+            # where the request did and hold one 4-byte value for each
+            # parameter asked for, or they would land on the wrong ones
+            statistics_response_matches = (
+                expected_statistics_start is not None
+                and response_start == expected_statistics_start
+                and self._expected_statistics_count is not None
+                and len(value) - 8 == 4 * self._expected_statistics_count
+            )
+        else:
+            statistics_response_matches = (
+                expected_statistics_start is not None
+                and response_start is not None
+                and response_start >= expected_statistics_start
+            )
 
         if answer_id in [0x75, 0x70]:
             monitor_data = parse_monitor_data(value)
@@ -969,6 +1031,18 @@ class DelongiPrimadonna:
             # Split requests: a reply with no request waiting may belong to
             # an earlier, timed-out batch, so it cannot be placed
             _LOGGER.debug('Ignoring a profile names reply nobody waits for')
+        elif (
+            answer_id == 0xA4
+            and self._profile_reply is not None
+            and not self._is_complete_profile_batch(value)
+        ):
+            # Cut short: keep none of it, so the load stays incomplete and
+            # is asked again
+            _LOGGER.debug(
+                'Ignoring an incomplete profile names reply: %s',
+                hexlify(value, " "),
+            )
+            self._profile_reply.set()
         elif answer_id == 0xA4:
             parsed = {}
             try:
@@ -980,6 +1054,7 @@ class DelongiPrimadonna:
             if parsed:
                 self._profiles.update(parsed)
             if self._profile_reply is not None:
+                self._profile_batch_complete = True
                 self._profile_reply.set()
             _LOGGER.debug(
                 "Available profiles: %s",
@@ -1006,9 +1081,11 @@ class DelongiPrimadonna:
             else:
                 _LOGGER.debug(
                     "Ignoring unexpected statistics response: "
-                    "expected start >= %s, got %s",
+                    "expected start %s (%s values), got %s: %s",
                     expected_statistics_start,
+                    self._expected_statistics_count,
                     response_start,
+                    hexlify(value, " "),
                 )
         elif answer_id == 0x95:
             self._handle_parameter_data(value)
@@ -1093,6 +1170,17 @@ class DelongiPrimadonna:
                 bytes(5) + bytes([mask & 0xFF, mask >> 8]))
         elif answer_id == 0x75:
             self.active_switches = parse_switches(raw_packet)
+
+    def _is_complete_profile_batch(self, value: bytes) -> bool:
+        """Whether a profile names reply holds every name asked for."""
+        count = self._profile_request_end - self._profile_request_start + 1
+        needed = (
+            PROFILE_NAMES_HEADER
+            + (count - 1) * PROFILE_NAME_STRIDE
+            + PROFILE_NAME_SIZE
+        )
+        # Not counting the CRC-16 trailer
+        return len(value) - 2 >= needed
 
     def _parse_profile_response(
         self,
@@ -1288,6 +1376,7 @@ class DelongiPrimadonna:
             command[4] = first
             command[5] = min(first + step - 1, self._n_profiles)
             self._profile_request_start = first
+            self._profile_request_end = command[5]
             if step == self._n_profiles:
                 await self.send_command(command)
                 continue
@@ -1295,11 +1384,15 @@ class DelongiPrimadonna:
             # status frame ends send_command's wait: hold the next request
             # until this one is answered.
             self._profile_reply = asyncio.Event()
+            self._profile_batch_complete = False
             try:
                 await self.send_command(command)
                 await asyncio.wait_for(
                     self._profile_reply.wait(), PROFILE_REPLY_TIMEOUT
                 )
+                if not self._profile_batch_complete:
+                    # Asked again on the next call
+                    return False
             except asyncio.TimeoutError:
                 # Stop here: a late reply to this batch must not be taken
                 # for the next one's
@@ -1453,8 +1546,14 @@ class DelongiPrimadonna:
                         self._expected_statistics_start = (
                             message_to_send[4] << 8
                         ) | message_to_send[5]
+                        self._expected_statistics_count = (
+                            message_to_send[6]
+                            if len(message_to_send) > 6
+                            else None
+                        )
                     else:
                         self._expected_statistics_start = None
+                        self._expected_statistics_count = None
 
                     response_received = False
                     try:
@@ -1497,6 +1596,7 @@ class DelongiPrimadonna:
                     finally:
                         self._response_event = None
                         self._expected_statistics_start = None
+                        self._expected_statistics_count = None
 
                     return response_received
                 except BleakError as error:
@@ -1511,9 +1611,9 @@ class DelongiPrimadonna:
                         attempt + 1
                     )
                     await self._drop_client()
-                    if written and _is_beverage_start(message_to_send):
-                        # The machine may already have the whole frame, and a
-                        # beverage start is not safe to repeat
+                    if written and _is_unsafe_to_repeat(message_to_send):
+                        # The machine may already have the whole frame, and
+                        # this command is not safe to repeat
                         _LOGGER.warning(
                             'Not retrying the %s command: a write failed '
                             'after sending began, so the machine may '

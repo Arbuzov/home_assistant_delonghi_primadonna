@@ -11,6 +11,8 @@ import sys
 from binascii import unhexlify
 from datetime import datetime
 
+from bleak.exc import BleakError
+
 sys.path.append(
     os.path.abspath(
         os.path.join(
@@ -86,6 +88,12 @@ async def feed(device, chunks):
         await device._process_raw_data(None, chunk)
 
 
+def expect_statistics(device, start, count):
+    """The statistics request send_command would be waiting on."""
+    device._expected_statistics_start = start
+    device._expected_statistics_count = count
+
+
 async def test_commands_convert_to_the_apps_frames():
     assert to_xor_frame(BYTES_LOAD_SWITCHES) == APP_READ_SWITCHES
     assert to_xor_frame(DEBUG) == APP_STATUS
@@ -112,14 +120,31 @@ async def test_reply_converts_to_the_crc16_layout():
     assert DelongiPrimadonna._has_valid_crc(converted)
 
 
-async def test_one_byte_reply_sets_the_mode_and_is_handled():
+async def test_status_reply_to_the_probe_sets_the_mode():
+    device = probing(make_device())
+
+    await feed(device, [STATUS_READY])
+
+    assert device.checksum_mode == CHECKSUM_XOR
+    assert device._checksum_event.is_set()
+    assert device.status == MACHINE_STATUS[7]
+
+    # From then on, other one-byte frames are read too
+    await feed(device, SWITCHES_REPLY)
+    assert device._switches_raw == 0x09
+    assert device.switches.cup_light is True
+
+
+async def test_probe_takes_no_other_one_byte_frame_as_proof():
+    # A 0x95 setting reply passes the one-byte check, but it is not what
+    # the probe asks for: it could be a CRC-16 frame that passes by chance
     device = probing(make_device())
 
     await feed(device, SWITCHES_REPLY)
 
-    assert device.checksum_mode == CHECKSUM_XOR
-    assert device._switches_raw == 0x09
-    assert device.switches.cup_light is True
+    assert device.checksum_mode is None
+    assert not device._checksum_event.is_set()
+    assert device._switches_raw is None
 
 
 async def test_one_byte_frame_without_a_probe_is_not_trusted():
@@ -133,7 +158,8 @@ async def test_one_byte_frame_without_a_probe_is_not_trusted():
 
 
 async def test_event_carries_the_frame_as_received():
-    device = probing(make_device())
+    device = make_device()
+    device.checksum_mode = CHECKSUM_XOR
     events = []
 
     async def record(value):
@@ -146,8 +172,9 @@ async def test_event_carries_the_frame_as_received():
 
 
 async def test_one_byte_reply_is_reassembled_from_small_notifications():
-    device = probing(make_device())
-    device._expected_statistics_start = 100
+    device = make_device()
+    device.checksum_mode = CHECKSUM_XOR
+    expect_statistics(device, 100, 10)
     device._response_event = asyncio.Event()
     chunks = [STATISTICS_100_REPLY[i:i + 6]
               for i in range(0, len(STATISTICS_100_REPLY), 6)]
@@ -183,7 +210,7 @@ async def test_detect_checksum_sends_the_probe_and_sees_the_reply():
         async def write_gatt_char(self, _characteristic, message):
             self.writes.append(bytes(message))
             asyncio.get_running_loop().create_task(
-                feed(device, SWITCHES_REPLY))
+                feed(device, [STATUS_READY]))
 
     client = AnsweringClient()
     await device._detect_checksum(client)
@@ -207,6 +234,56 @@ async def test_detect_checksum_without_reply_leaves_mode_unknown(
     await device._detect_checksum(SilentClient())
 
     assert device.checksum_mode is None
+
+
+async def test_probe_write_counts_against_the_timeout(monkeypatch):
+    monkeypatch.setattr(
+        "delonghi_primadonna.device.CHECKSUM_PROBE_TIMEOUT", 0.01)
+    device = make_device()
+
+    class StuckClient:
+        async def write_gatt_char(self, _characteristic, _message):
+            await asyncio.Event().wait()
+
+    # Returns after the probe timeout instead of waiting for the write
+    await asyncio.wait_for(device._detect_checksum(StuckClient()), 1)
+
+    assert device.checksum_mode is None
+    assert device._checksum_event is None
+
+
+# The reviewer's synthetic reply for counters 178-181: valid under both
+# checksums (read as CRC-16, it ends one counter early)
+AMBIGUOUS_STATS_178 = bytes.fromhex(
+    "d0 16 a1 0f 00 b2 00 00 00 72 00 00 00 47 00 00 00 00 00 00 00 00 ba")
+
+
+async def test_frame_valid_under_both_checksums_keeps_the_xor_mode():
+    assert has_valid_xor_checksum(AMBIGUOUS_STATS_178)
+    assert DelongiPrimadonna._has_valid_crc(AMBIGUOUS_STATS_178)
+    device = make_device()
+    device.checksum_mode = CHECKSUM_XOR
+    expect_statistics(device, 178, 4)
+
+    await feed(device, [AMBIGUOUS_STATS_178])
+
+    assert device.checksum_mode == CHECKSUM_XOR
+    assert device.statistics[178] == 0x72
+    assert device.statistics[179] == 0x47
+    assert device.statistics[181] == 0
+
+    # ... and the next status frame is still read
+    await feed(device, [STATUS_STANDBY])
+    assert device.machine_state == 0
+
+
+async def test_frame_valid_under_both_checksums_keeps_the_crc16_mode():
+    device = make_device()
+    device.checksum_mode = CHECKSUM_CRC16
+
+    await feed(device, [AMBIGUOUS_STATS_178])
+
+    assert device.checksum_mode == CHECKSUM_CRC16
 
 
 class RecordingClient:
@@ -272,26 +349,58 @@ async def test_crc16_machines_are_unchanged(monkeypatch):
 
 
 # Replies to the two halves of the profile names request, from Home
-# Assistant's log through an ESPHome proxy (slots 3-6 are unused)
-PROFILES_1_3 = bytes.fromhex(
+# Assistant's log through an ESPHome proxy (slots 3-6 are unused). That
+# log showed them converted to the CRC-16 layout; the machine sends them
+# with the one-byte checksum.
+PROFILES_1_3 = bytes(to_xor_frame(bytes.fromhex(
     "d044a4f0004a0052000000000000000000000000000000"
     "0004004b00520000000000000000000000000000000009"
     "000000000000000000000000000000000000000003e032"
-)
-PROFILES_4_6 = bytes.fromhex(
+)))
+PROFILES_4_6 = bytes(to_xor_frame(bytes.fromhex(
     "d044a4f000000000000000000000000000000000000000"
     "0007000000000000000000000000000000000000000008"
     "00000000000000000000000000000000000000000974a5"
-)
+)))
 
 
-async def test_profile_names_are_requested_three_at_a_time(monkeypatch):
-    monkeypatch.setattr("asyncio.wait_for", answered_wait_for)
-    client = RecordingClient()
+class AnsweringClient(RecordingClient):
+    """Answers each write with the next of the given frames."""
+
+    def __init__(self, device, replies):
+        super().__init__()
+        self.device = device
+        self.replies = iter(replies)
+
+    async def write_gatt_char(self, _characteristic, message):
+        await super().write_gatt_char(_characteristic, message)
+        reply = next(self.replies, None)
+        if reply is not None:
+            asyncio.get_running_loop().create_task(
+                feed(self.device, [reply]))
+
+
+REAL_WAIT_FOR = asyncio.wait_for
+
+
+async def quick_wait_for(awaitable, timeout):
+    """asyncio.wait_for with the reply timeouts cut short."""
+    return await REAL_WAIT_FOR(awaitable, 0.05)
+
+
+def answering_device(monkeypatch, replies):
+    monkeypatch.setattr("asyncio.wait_for", quick_wait_for)
     device = make_device()
+    client = AnsweringClient(device, replies)
     device._client = client
     device._connect = fake_connect
     device.checksum_mode = CHECKSUM_XOR
+    return device, client
+
+
+async def test_profile_names_are_requested_three_at_a_time(monkeypatch):
+    device, client = answering_device(
+        monkeypatch, [PROFILES_1_3, PROFILES_4_6])
     device._n_profiles = 6
 
     assert await device._load_profile_names() is True
@@ -343,10 +452,10 @@ async def test_second_half_of_profile_names_lands_in_slots_4_to_6():
     device._n_profiles = 6
 
     device._profile_request_start = 1
-    assert device._parse_profile_response(list(PROFILES_1_3)) == {
-        1: "JR", 2: "KR"}
+    assert device._parse_profile_response(
+        list(to_crc16_frame(PROFILES_1_3))) == {1: "JR", 2: "KR"}
 
-    named = bytearray(PROFILES_4_6)
+    named = bytearray(to_crc16_frame(PROFILES_4_6))
     named[4:8] = "AB".encode("utf-16-be")
     device._profile_request_start = 4
     assert device._parse_profile_response(list(named)) == {4: "AB"}
@@ -435,6 +544,34 @@ async def test_next_profile_request_waits_for_the_reply(monkeypatch):
     assert "JR" not in (device._profiles.get(4), device._profiles.get(5))
 
 
+def cut_short(frame, length):
+    """A one-byte checksum frame cut to ``length`` bytes and re-signed."""
+    short = bytearray(frame[:length - 1])
+    short[1] = length - 1
+    return with_xor(bytes(short))
+
+
+async def test_incomplete_profile_batch_is_asked_again(monkeypatch):
+    named = bytearray(PROFILES_1_3)
+    named[4 + 2 * 21:4 + 2 * 21 + 4] = "CD".encode("utf-16-be")
+    named = with_xor(bytes(named[:-1]))
+    # Slots 1 and 2 arrive, slot 3 is cut off
+    short = cut_short(named, 50)
+    device, client = answering_device(
+        monkeypatch, [short, named, PROFILES_4_6])
+    device._n_profiles = 6
+    before = dict(device._profiles)
+
+    assert await device._load_profile_names() is False
+    assert len(client.writes) == 1
+    assert device._profiles == before
+
+    assert await device._load_profile_names() is True
+    assert len(client.writes) == 3
+    assert device._profiles[1] == "JR"
+    assert device._profiles[3] == "CD"
+
+
 # Statistics replies Coffee Link read, and the totals the machine's own
 # statistics screen showed: coffee only 318, with milk 4314, milk cleans
 # 3879, descales 16, water 1613 L
@@ -466,7 +603,7 @@ async def test_statistics_match_the_machines_screen():
     for reply in (STATISTICS_100_REPLY, STATS_110, STATS_150, STATS_160,
                   STATS_170, STATS_180):
         # As set by send_command for the matching request
-        device._expected_statistics_start = (reply[4] << 8) | reply[5]
+        expect_statistics(device, (reply[4] << 8) | reply[5], 10)
         await feed(device, [reply])
 
     assert device.statistics[-3077] == 318
@@ -559,7 +696,7 @@ async def test_totals_wait_for_every_counter():
     device.checksum_mode = CHECKSUM_XOR
     # 160-169 and 170-179 only: 158-159 and 180-181 are missing
     for reply in (STATS_160, STATS_170):
-        device._expected_statistics_start = (reply[4] << 8) | reply[5]
+        expect_statistics(device, (reply[4] << 8) | reply[5], 10)
         await feed(device, [reply])
 
     assert -3077 not in device.statistics
@@ -587,7 +724,8 @@ async def test_unanswered_hour_leaves_the_minute_alone(monkeypatch):
 async def test_unknown_checksum_is_probed_again_on_a_live_connection(
         monkeypatch):
     # The first probe's reply was lost, but the connection stayed up
-    monkeypatch.setattr("asyncio.wait_for", fake_wait_for)
+    monkeypatch.setattr(
+        "delonghi_primadonna.device.CHECKSUM_PROBE_TIMEOUT", 0.01)
     client = RecordingClient()
     device = make_device()
     device._client = client
@@ -669,3 +807,78 @@ async def test_long_frame_reports_the_milk_caddy_and_progress():
     await feed(device, [with_xor(CADDY_REMOVED)])
     assert device.steam_nozzle == "detached"
     assert device.is_dispensing is False
+
+
+async def test_statistics_reply_must_start_where_the_request_did(
+        monkeypatch):
+    # Asked for 10 counters from 100, answered from 180
+    device, _client = answering_device(monkeypatch, [STATS_180])
+
+    assert await device.get_statistics(100, 10) is False
+
+    assert 180 not in device.statistics
+    assert 100 not in device.statistics
+
+
+async def test_statistics_reply_must_hold_every_counter_asked_for(
+        monkeypatch):
+    # Asked for 10 counters from 100, answered with one
+    one_value = with_xor(bytes.fromhex("d0 0a a1 0f 00 64 00 00 00 05"))
+    device, _client = answering_device(monkeypatch, [one_value])
+
+    assert await device.get_statistics(100, 10) is False
+
+    assert 100 not in device.statistics
+
+
+async def test_statistics_reply_for_the_request_is_taken(monkeypatch):
+    device, _client = answering_device(monkeypatch, [STATISTICS_100_REPLY])
+
+    assert await device.get_statistics(100, 10) is True
+
+    assert device.statistics[100] == 0x0040D65C
+
+
+async def no_sleep(_seconds):
+    return None
+
+
+class FailingClient(RecordingClient):
+    """Every write fails after it began."""
+
+    async def write_gatt_char(self, _characteristic, message):
+        await super().write_gatt_char(_characteristic, message)
+        raise BleakError("lost")
+
+
+async def test_power_on_is_not_replayed_after_a_failed_write(monkeypatch):
+    # Nothing shows that the machine takes 0x82 twice without harm
+    monkeypatch.setattr("asyncio.sleep", no_sleep)
+    client = FailingClient()
+    device = make_device()
+    device.checksum_mode = CHECKSUM_XOR
+
+    async def reconnect():
+        device._client = client
+
+    device._connect = reconnect
+
+    assert await device.send_command(BYTES_POWER, retries=3) is False
+
+    assert client.writes == [APP_POWER_ON]
+
+
+async def test_other_one_byte_commands_are_still_retried(monkeypatch):
+    monkeypatch.setattr("asyncio.sleep", no_sleep)
+    client = FailingClient()
+    device = make_device()
+    device.checksum_mode = CHECKSUM_XOR
+
+    async def reconnect():
+        device._client = client
+
+    device._connect = reconnect
+
+    await device.send_command(list(BYTES_LOAD_SWITCHES), retries=3)
+
+    assert client.writes == [APP_READ_SWITCHES] * 3
