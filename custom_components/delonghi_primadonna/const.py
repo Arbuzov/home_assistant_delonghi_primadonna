@@ -252,13 +252,6 @@ XOR_COFFEE_STATISTICS = range(158, 167)
 XOR_MILK_BEVERAGE_STATISTICS = range(167, 182)
 XOR_MILK_CLEANING_STATISTIC = 115
 
-# The clock of these machines is two settings, read and written like the
-# others (0x95 / 0x90): hour at 0x5f and minute at 0x60. They do not answer
-# the clock command (0xE2), which Coffee Link also sends them in vain.
-# Found by reading both before and after setting the clock on the machine.
-XOR_CLOCK_HOUR_PARAM = 0x5F
-XOR_CLOCK_MINUTE_PARAM = 0x60
-
 # Key of the milk cleaning count in DelongiPrimadonna.statistics, filled
 # from the counter the machine uses (111, or 115 on the machines above)
 STATISTIC_MILK_CLEANING = -111

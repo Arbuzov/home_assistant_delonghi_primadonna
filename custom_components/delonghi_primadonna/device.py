@@ -12,7 +12,7 @@ import time
 import uuid
 from binascii import crc_hqx, hexlify
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from enum import IntFlag
 
 from bleak.exc import BleakDBusError, BleakError
@@ -47,8 +47,7 @@ from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     STATISTIC_MILK_CLEANING, STATISTICS_CONTIGUOUS, STEAM_OFF,
                     STEAM_ON, SWITCH_BIT_CUP_LIGHT, SWITCH_BIT_ENERGY_SAVE,
                     SWITCH_BIT_SOUNDS, WATER_SHORTAGE, WATER_TANK_DETACHED,
-                    XOR_CHECKSUM_SEED, XOR_CLOCK_HOUR_PARAM,
-                    XOR_CLOCK_MINUTE_PARAM, XOR_COFFEE_STATISTICS,
+                    XOR_CHECKSUM_SEED, XOR_COFFEE_STATISTICS,
                     XOR_MILK_BEVERAGE_STATISTICS, XOR_MILK_CLEANING_STATISTIC,
                     XOR_STATISTICS_REQUESTS, XOR_STATUS_PROBE)
 from .machine_switch import MachineSwitch, parse_switches
@@ -539,8 +538,6 @@ class DelongiPrimadonna:
         self._profile_lock = asyncio.Lock()
         # Machine state from the last monitor frame (0 = turned off)
         self.machine_state: int | None = None
-        # Clock writes are two commands on one-byte checksum machines
-        self._clock_lock = asyncio.Lock()
 
         # Build dynamic beverage list from machine recipes
         # name -> {id, coffee_qty, milk_qty}
@@ -1420,42 +1417,14 @@ class DelongiPrimadonna:
         """Set device clock from provided datetime."""
         await self._ensure_checksum_mode()
         if self.checksum_mode == CHECKSUM_XOR:
-            # The clock is two settings on these machines (issue #189).
-            # They take no seconds, so write the next whole minute as it
-            # starts: written mid-minute, the clock ran up to a minute slow.
-            # One sync at a time, so two cannot mix hours and minutes.
-            async with self._clock_lock:
-                target = (dt + timedelta(minutes=1)).replace(
-                    second=0, microsecond=0)
-                await asyncio.sleep((target - dt).total_seconds())
-                if not await self._write_setting(
-                    XOR_CLOCK_HOUR_PARAM, target.hour
-                ):
-                    _LOGGER.warning(
-                        'Clock not set: the machine did not answer')
-                    return
-                if not await self._write_setting(
-                    XOR_CLOCK_MINUTE_PARAM, target.minute
-                ):
-                    _LOGGER.warning(
-                        'Clock half set: the hour was written, the minute '
-                        'was not answered')
+            # These machines ignore the clock command (0xE2); setting their
+            # clock is left to a later change (issue #189)
+            _LOGGER.debug('Clock sync is not supported on this machine yet')
             return
         packet = BYTES_TIME_COMMAND.copy()
         packet[4] = dt.hour & 0xFF
         packet[5] = dt.minute & 0xFF
         await self.send_command(packet)
-
-    async def _write_setting(self, param: int, value: int) -> bool:
-        """Write a one-byte setting (0x90), as Coffee Link does.
-
-        False when nothing came back; True is not a proof of acceptance
-        (see send_command).
-        """
-        packet = BYTES_SWITCH_COMMAND.copy()
-        packet[5] = param
-        packet[9] = value & 0xFF
-        return await self.send_command(packet)
 
     def profile_name(self, profile_id: int | None) -> str | None:
         """Return the name for a profile id, or None if unknown."""
