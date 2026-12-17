@@ -34,18 +34,23 @@ _SELECTABLE_MODELS = [
 # between identical entries (#223). ("MAESTOSA CN" is a separate label
 # and not part of that ambiguity, which is why eight entries carry a
 # Maestosa-ish name but only seven collide.) Qualify only the ambiguous
-# names with their product code; unique names stay clean.
+# names; unique names stay clean. The product code alone does not tell
+# the user which entry is theirs, so the catalog `type` - the reference
+# printed on the machine, e.g. ECAM516.45.MB - comes first.
 _NAME_COUNTS = Counter(model.name for model in _SELECTABLE_MODELS)
 
+
+def _model_label(model) -> str:
+    """Return the dropdown label for a model."""
+    if _NAME_COUNTS[model.name] == 1:
+        return model.name
+    if model.type:
+        return f'{model.name} - {model.type} ({model.product_code})'
+    return f'{model.name} ({model.product_code})'
+
+
 MODEL_OPTIONS = [
-    SelectOptionDict(
-        value=model.product_code,
-        label=(
-            model.name
-            if _NAME_COUNTS[model.name] == 1
-            else f'{model.name} ({model.product_code})'
-        ),
-    )
+    SelectOptionDict(value=model.product_code, label=_model_label(model))
     for model in _SELECTABLE_MODELS
 ]
 
