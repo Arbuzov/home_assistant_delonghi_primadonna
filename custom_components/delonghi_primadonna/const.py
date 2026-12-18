@@ -319,6 +319,18 @@ DEVICE_TURNOFF = [0xd0, 0x12, 0x75, 0x0f, 0x01, 0x01, 0x00, 0x00,
                   0x00, 0x00, 0x03, 0x64, 0x00, 0x00, 0x00, 0x00,
                   0x00, 0xd6, 0x96]
 
+# Machines whose custom recipes are known to answer a recipe read (0xA6),
+# so a start can carry the quantities stored on the machine (#286). On
+# these, a zero-quantity start cancels the drink: when the read fails, the
+# start is skipped instead of falling back to it. Other machines keep the
+# zero-quantity fallback. Same rule as STANDBY_VERIFIED_PRODUCT_CODES: a
+# code is listed on an owner's report, siblings only with the same `type`.
+RECIPE_READ_VERIFIED_PRODUCT_CODES = (
+    # PrimaDonna S - ECAM516.45.MB, the machine in #286: Custom 1 read and
+    # started from its stored quantities daily since 2026-11-14.
+    '0132215355',
+)
+
 START_COFFEE = [0xd0, 0x12, 0x75, 0x0f, 0x01, 0x05, 0x00, 0x00,
                 0x00, 0x07, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x00, 0x5c, 0xa7]

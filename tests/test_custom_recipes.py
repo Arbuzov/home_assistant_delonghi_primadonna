@@ -15,6 +15,7 @@ sys.path.append(
     )
 )
 
+from delonghi_primadonna.const import BEVERAGE_NONE  # noqa: E402
 from delonghi_primadonna.device import (  # noqa: E402
     DelongiPrimadonna, _build_recipe_read_command,
     _build_recipe_start_command, _parse_recipe_quantity)
@@ -26,6 +27,9 @@ CONFIG = {
     "model": "0132215355",
     "name": "TEST",
 }
+# Maestosa: Custom 1 is recipe 230 without quantities too, but the model is
+# not in RECIPE_READ_VERIFIED_PRODUCT_CODES, so it keeps the old fallback.
+LEGACY_CONFIG = {**CONFIG, "model": "0132268000"}
 
 
 def with_crc(frame):
@@ -102,9 +106,6 @@ async def test_custom_start_uses_stored_quantities():
             )
         return True
 
-    async def no_event(value):
-        return None
-
     device.send_command = send_command
     device._event_trigger = no_event
 
@@ -122,8 +123,14 @@ async def test_custom_start_uses_stored_quantities():
     assert device.cooking == "Custom 1"
 
 
-async def test_custom_start_falls_back_without_answer():
-    device = DelongiPrimadonna(CONFIG, FakeHass())
+async def no_event(value):
+    return None
+
+
+async def test_legacy_custom_start_falls_back_without_answer():
+    """A model not known to answer recipe reads keeps the old start."""
+    device = DelongiPrimadonna(LEGACY_CONFIG, FakeHass())
+    device.recipe_read_timeout = 0.05
     sent = []
 
     async def send_command(message, retries=3):
@@ -132,11 +139,84 @@ async def test_custom_start_falls_back_without_answer():
 
     device.send_command = send_command
 
-    task = asyncio.ensure_future(device.beverage_start("Custom 1"))
-    await asyncio.wait_for(task, 5)
+    await asyncio.wait_for(device.beverage_start("Custom 1"), 5)
 
+    assert not device.recipe_reads_supported
     assert sent[0][2] == 0xA6
     assert sent[1][:6] == [0x0D, 0x0D, 0x83, 0xF0, 0xE6, 0x01]
+    assert device.cooking == "Custom 1"
+
+
+async def test_supported_read_timeout_sends_no_start():
+    """No answer to the read: no zero-quantity START, cooking unchanged."""
+    device = DelongiPrimadonna(CONFIG, FakeHass())
+    device.recipe_read_timeout = 0.05
+    sent = []
+
+    async def send_command(message, retries=3):
+        sent.append(list(message))
+        return True
+
+    device.send_command = send_command
+
+    await asyncio.wait_for(device.beverage_start("Custom 1"), 5)
+
+    assert device.recipe_reads_supported
+    assert [m[2] for m in sent] == [0xA6]
+    assert device.cooking == BEVERAGE_NONE
+
+
+async def test_supported_unknown_ingredient_sends_no_start():
+    """An answer with an unknown tag (30 01) is a failed read too."""
+    device = DelongiPrimadonna(CONFIG, FakeHass())
+    device.recipe_read_timeout = 0.05
+    device._event_trigger = no_event
+    sent = []
+
+    async def send_command(message, retries=3):
+        sent.append(list(message))
+        if message[2] == 0xA6:
+            await device._handle_data(
+                None, recipe_answer(message[4], message[5], [0x30, 0x01])
+            )
+        return True
+
+    device.send_command = send_command
+
+    await asyncio.wait_for(device.beverage_start("Custom 1"), 5)
+
+    assert [m[2] for m in sent] == [0xA6]
+    assert device.cooking == BEVERAGE_NONE
+    assert device._recipe_waiters == {}
+
+
+async def test_supported_deadline_before_read_is_sent_sends_no_start():
+    """The deadline runs out while the read waits to be sent.
+
+    As with #300's checksum probe on a cold connection: the link is busy
+    for the whole deadline, so the read never goes out. The start must take
+    the same safe path, not follow with a START (``75, 75, 83``).
+    """
+    device = DelongiPrimadonna(CONFIG, FakeHass())
+    device.recipe_read_timeout = 0.05
+    busy = asyncio.Lock()
+    await busy.acquire()
+    sent = []
+
+    async def send_command(message, retries=3):
+        async with busy:
+            sent.append(list(message))
+        return True
+
+    device.send_command = send_command
+
+    await asyncio.wait_for(device.beverage_start("Custom 1"), 5)
+    busy.release()
+    await asyncio.sleep(0)
+
+    assert sent == []
+    assert device.cooking == BEVERAGE_NONE
+    assert device._recipe_waiters == {}
 
 
 async def test_overlapping_reads_share_one_request():

@@ -38,9 +38,10 @@ from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
                     ESPRESSO2_OFF, ESPRESSO2_ON, ESPRESSO_OFF, ESPRESSO_ON,
                     HOTWATER_OFF, HOTWATER_ON, LONG_OFF, LONG_ON,
                     MACHINE_STATUS, NAME_CHARACTERISTIC, NOZZLE_STATE,
-                    PARAM_SWITCHES, START_COFFEE, STEAM_OFF, STEAM_ON,
-                    SWITCH_BIT_CUP_LIGHT, SWITCH_BIT_ENERGY_SAVE,
-                    SWITCH_BIT_SOUNDS, WATER_SHORTAGE, WATER_TANK_DETACHED)
+                    PARAM_SWITCHES, RECIPE_READ_VERIFIED_PRODUCT_CODES,
+                    START_COFFEE, STEAM_OFF, STEAM_ON, SWITCH_BIT_CUP_LIGHT,
+                    SWITCH_BIT_ENERGY_SAVE, SWITCH_BIT_SOUNDS, WATER_SHORTAGE,
+                    WATER_TANK_DETACHED)
 from .machine_switch import MachineSwitch, parse_switches
 from .model import get_machine_model
 
@@ -419,6 +420,9 @@ class DelongiPrimadonna:
         # One pending read per (profile, recipe): replies are matched to
         # the read waiting for them, never to a later one.
         self._recipe_waiters: dict[tuple[int, int], asyncio.Future] = {}
+        # Seconds a custom recipe start waits for the recipe read, request
+        # included (a deadline reached before the read is sent counts too).
+        self.recipe_read_timeout = 3.0
         self.statistics: dict[int, int | float] = {}
         self._last_stats_request = 0.0
         self._stats_lock = asyncio.Lock()
@@ -1009,6 +1013,15 @@ class DelongiPrimadonna:
                     # use the ones stored on the machine, as Coffee Link
                     # does. Sending 0 makes the machine cancel (#286).
                     cmd = await self._build_stored_recipe_start(rid)
+                    if cmd is None and self.recipe_reads_supported:
+                        # On this machine the zero-quantity start below
+                        # cancels the drink: send nothing, leave `cooking`.
+                        _LOGGER.warning(
+                            "Not starting %s: its recipe could not be read "
+                            "from the machine",
+                            beverage,
+                        )
+                        return
                 if cmd is None:
                     cmd = _build_start_command(
                         rid, recipe['coffee_qty'], recipe['milk_qty']
@@ -1051,16 +1064,28 @@ class DelongiPrimadonna:
             if owner and self._recipe_waiters.get(key) is waiter:
                 del self._recipe_waiters[key]
 
+    @property
+    def recipe_reads_supported(self) -> bool:
+        """Whether this model is known to answer recipe reads (0xa6)."""
+        return self.product_code in RECIPE_READ_VERIFIED_PRODUCT_CODES
+
     async def _build_stored_recipe_start(self, recipe_id: int):
-        """Build a start frame from the recipe stored on the machine."""
+        """Build a start frame from the recipe stored on the machine.
+
+        Return None when the read times out (before or after the request
+        is sent) or its answer cannot be parsed.
+        """
         profile = self.active_profile_id or 1
-        ingredients = await self.read_recipe_quantities(recipe_id, profile)
+        ingredients = await self.read_recipe_quantities(
+            recipe_id, profile, timeout=self.recipe_read_timeout
+        )
         if not ingredients:
-            _LOGGER.warning(
-                "No stored recipe read for recipe %d (profile %d), "
-                "starting it without quantities",
-                recipe_id, profile,
-            )
+            if not self.recipe_reads_supported:
+                _LOGGER.warning(
+                    "No stored recipe read for recipe %d (profile %d), "
+                    "starting it without quantities",
+                    recipe_id, profile,
+                )
             return None
         cmd = _build_recipe_start_command(recipe_id, ingredients, profile)
         if len(cmd) > MAX_SINGLE_WRITE:
