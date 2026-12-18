@@ -81,6 +81,10 @@ async def test_utility_sensor_keeps_restored_value_before_live_stats_arrive():
     device.statistics[-3077] = 7615
     assert sensor.native_value == 17
 
+    # Subsequent live usage updates are computed from the live lifetime total
+    device.statistics[-3077] = 7618
+    assert sensor.native_value == 20
+
 
 async def test_utility_sensor_waits_for_live_stats_after_offline_rollover():
     """If the period changed while HA was down, wait for lifetime stats."""

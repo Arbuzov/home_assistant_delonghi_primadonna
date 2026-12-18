@@ -368,11 +368,10 @@ class DelongiPrimadonna:
         self._last_stats_request = 0.0
         self._stats_lock = asyncio.Lock()
         self._switches_raw: int | None = None
-        self._last_switches_request = 0.0
+        self._last_switches_request: float | None = None
         self._switches_task: asyncio.Task | None = None
         self._in_standby = False
         self._stats_polled_in_standby = False
-        self._switches_polled_in_standby = False
         self._statistics_task: asyncio.Task | None = None
         self._status_task: asyncio.Task | None = None
         self._last_status_request: float | None = None
@@ -542,7 +541,7 @@ class DelongiPrimadonna:
 
     def schedule_switches_update(self) -> None:
         """Schedule a settings switch read (0x95) when needed."""
-        if self._in_standby and self._switches_polled_in_standby:
+        if self._in_standby:
             return
 
         task = self._switches_task
@@ -550,7 +549,8 @@ class DelongiPrimadonna:
             return
 
         if (
-            time.monotonic() - self._last_switches_request
+            self._last_switches_request is not None
+            and time.monotonic() - self._last_switches_request
             < SWITCHES_UPDATE_INTERVAL
         ):
             return
@@ -719,17 +719,16 @@ class DelongiPrimadonna:
 
     async def update_switches(self) -> None:
         """Request the settings parameter with throttling."""
-        if self._in_standby and self._switches_polled_in_standby:
+        if self._in_standby:
             return
         current_time = time.monotonic()
         if (
-            current_time - self._last_switches_request
+            self._last_switches_request is not None
+            and current_time - self._last_switches_request
             < SWITCHES_UPDATE_INTERVAL
         ):
             return
         self._last_switches_request = current_time
-        if self._in_standby:
-            self._switches_polled_in_standby = True
         await self.send_command(BYTES_LOAD_SWITCHES.copy())
 
     async def _event_trigger(self, value):
@@ -910,7 +909,6 @@ class DelongiPrimadonna:
         if monitor_data.status > 0:
             self._in_standby = False
             self._stats_polled_in_standby = False
-            self._switches_polled_in_standby = False
         else:
             self._in_standby = True
 
@@ -1113,6 +1111,7 @@ class DelongiPrimadonna:
                 _LOGGER.info('TimeoutError: %s at device connection', error)
             except asyncio.CancelledError:
                 self.connected = False
+                await self._drop_client()
                 raise
 
         if self.connected and not self._profiles_loaded:
@@ -1312,15 +1311,16 @@ class DelongiPrimadonna:
 
     async def _drop_client(self) -> None:
         """Disconnect and forget the BLE client."""
-        if self._client is not None:
+        client = self._client
+        self._client = None
+        if client is not None:
             try:
                 await asyncio.wait_for(
-                    self._client.disconnect(),
+                    client.disconnect(),
                     timeout=5,
                 )
             except Exception:  # noqa: BLE001
                 pass
-        self._client = None
 
     async def _parse_statistics(self, data: bytes) -> None:
         """Parse statistics response"""

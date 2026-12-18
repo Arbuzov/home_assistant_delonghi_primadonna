@@ -22,6 +22,7 @@ from delonghi_primadonna.const import (AVAILABLE_PROFILES,  # noqa: E402
                                        BYTES_POWER,
                                        BYTES_STATISTICS_COMMAND, COFFE_ON)
 from delonghi_primadonna.device import (STATUS_UPDATE_INTERVAL,  # noqa: E402
+                                        SWITCHES_UPDATE_INTERVAL,
                                         DelongiPrimadonna, DeviceNotVisible)
 from delonghi_primadonna.device_tracker import \
     DelongiPrimadonnaDeviceTracker  # noqa: E402
@@ -952,7 +953,9 @@ async def test_switches_task_deduplicates_and_cancels():
         await asyncio.Event().wait()
 
     device.update_switches = switches_update
-    device._last_switches_request = 0.0
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
 
     power_save = DelongiPrimadonnaPowerSaveSwitch(device, hass)
     sounds = DelongiPrimadonnaSoundsSwitch(device, hass)
@@ -987,7 +990,9 @@ async def test_switches_update_exception_is_contained_and_reschedulable():
         raise RuntimeError("switches failed")
 
     device.update_switches = failing_switches_update
-    device._last_switches_request = 0.0
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
 
     device.schedule_switches_update()
     first_task = device._switches_task
@@ -1008,7 +1013,7 @@ async def test_switches_update_exception_is_contained_and_reschedulable():
 
 
 async def test_standby_pauses_repeated_statistics_and_switches_polls():
-    """Standby allows one catch-up poll, then pauses until wake."""
+    """Standby skips 0x95 switches and limits 0xA2 to one catch-up poll."""
     hass = FakeHass()
     device = make_device(hass)
     device.connected = True
@@ -1027,34 +1032,42 @@ async def test_standby_pauses_repeated_statistics_and_switches_polls():
     assert device.switches.is_on is False
     assert device._in_standby is True
 
-    # Allow one catch-up poll while in standby
-    device._last_stats_request = 0.0
-    device._last_switches_request = 0.0
-    await device.update_statistics()
+    # In standby, statistics gets one catch-up poll; switches are skipped
+    device._last_stats_request = time.monotonic() - 61
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
+    device.schedule_switches_update()
     await device.update_switches()
-    assert sent == [0xA2, 0x95]
+    await device.update_statistics()
+    assert device._switches_task is None
+    assert sent == [0xA2]
 
     # Subsequent standby polls must be skipped (both scheduled and direct)
-    device._last_stats_request = 0.0
-    device._last_switches_request = 0.0
+    device._last_stats_request = time.monotonic() - 61
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
     device.schedule_statistics_update()
     device.schedule_switches_update()
     await device.update_statistics()
     await device.update_switches()
     assert device._statistics_task is None
     assert device._switches_task is None
-    assert sent == [0xA2, 0x95]
+    assert sent == [0xA2]
 
     # Machine wakes up via CRC-valid 0x75 frame (status=7)
     await device._process_raw_data(None, make_monitor_packet(7))
     assert device.switches.is_on is True
     assert device._in_standby is False
 
-    device._last_stats_request = 0.0
-    device._last_switches_request = 0.0
+    device._last_stats_request = time.monotonic() - 61
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
     await device.update_statistics()
     await device.update_switches()
-    assert sent == [0xA2, 0x95, 0xA2, 0x95]
+    assert sent == [0xA2, 0xA2, 0x95]
 
 
 async def test_get_device_name_drops_client_on_bleak_error_and_timeout():
@@ -1093,6 +1106,46 @@ async def test_get_device_name_drops_client_on_bleak_error_and_timeout():
         assert device.connected is False
         assert device._client is None
         assert client.disconnect_calls == 1
+
+
+async def test_get_device_name_drops_client_on_cancellation():
+    """get_device_name must drop the BLE client when cancelled mid-I/O."""
+
+    class CancelledWriteClient:
+        is_connected = True
+
+        def __init__(self):
+            self.disconnect_calls = 0
+
+        async def read_gatt_char(self, _characteristic):
+            return b"TEST"
+
+        async def write_gatt_char(self, _characteristic, _message):
+            raise asyncio.CancelledError
+
+        async def disconnect(self):
+            self.disconnect_calls += 1
+            self.is_connected = False
+
+    device = make_device()
+    device.connected = True
+    client = CancelledWriteClient()
+
+    async def fake_connect():
+        device._client = client
+
+    device._connect = fake_connect
+
+    cancelled = False
+    try:
+        await device.get_device_name()
+    except asyncio.CancelledError:
+        cancelled = True
+
+    assert cancelled is True
+    assert device.connected is False
+    assert device._client is None
+    assert client.disconnect_calls == 1
 
 
 async def test_send_command_handles_write_timeout_and_drops_client():
@@ -1184,6 +1237,7 @@ async def run_tests():
     await test_switches_update_exception_is_contained_and_reschedulable()
     await test_standby_pauses_repeated_statistics_and_switches_polls()
     await test_get_device_name_drops_client_on_bleak_error_and_timeout()
+    await test_get_device_name_drops_client_on_cancellation()
     await test_send_command_handles_write_timeout_and_drops_client()
 
     print(
