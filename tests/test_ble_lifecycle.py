@@ -3,6 +3,7 @@ import logging
 import os
 import sys
 import time
+from binascii import crc_hqx
 
 from bleak.exc import BleakError
 
@@ -19,13 +20,16 @@ sys.path.append(
 import delonghi_primadonna.device as device_module  # noqa: E402
 from delonghi_primadonna.const import (AVAILABLE_PROFILES,  # noqa: E402
                                        BYTES_POWER,
-                                       BYTES_STATISTICS_COMMAND)
+                                       BYTES_STATISTICS_COMMAND, COFFE_ON)
 from delonghi_primadonna.device import (STATUS_UPDATE_INTERVAL,  # noqa: E402
+                                        SWITCHES_UPDATE_INTERVAL,
                                         DelongiPrimadonna, DeviceNotVisible)
 from delonghi_primadonna.device_tracker import \
     DelongiPrimadonnaDeviceTracker  # noqa: E402
 from delonghi_primadonna.sensor import \
     DelongiPrimadonnaStatusSensor  # noqa: E402
+from delonghi_primadonna.switch import (  # noqa: E402
+    DelongiPrimadonnaPowerSaveSwitch, DelongiPrimadonnaSoundsSwitch)
 
 CONFIG = {
     "mac": "00:11:22:33:44:55",
@@ -921,6 +925,325 @@ async def test_profiles_isolated_between_devices():
     assert make_device(FakeHass()).profiles == list(defaults.values())
 
 
+def make_monitor_packet(status: int) -> bytes:
+    """Build a CRC-valid 0x75 monitor frame with the given machine status."""
+    body = bytearray(17)
+    body[0] = 0xD0
+    body[1] = 18
+    body[2] = 0x75
+    body[3] = 0x0F
+    body[9] = status
+    crc = crc_hqx(bytes(body), 0x1D0F).to_bytes(2, "big")
+    return bytes(body) + crc
+
+
+async def test_switches_task_deduplicates_and_cancels():
+    """Settings switches must schedule in the background, never block."""
+    hass = FakeHass()
+    device = make_device(hass)
+    device.connected = True
+
+    calls = 0
+    started = asyncio.Event()
+
+    async def switches_update():
+        nonlocal calls
+        calls += 1
+        started.set()
+        await asyncio.Event().wait()
+
+    device.update_switches = switches_update
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
+    # A monitor frame has confirmed the machine is awake
+    await device._process_raw_data(None, make_monitor_packet(7))
+
+    power_save = DelongiPrimadonnaPowerSaveSwitch(device, hass)
+    sounds = DelongiPrimadonnaSoundsSwitch(device, hass)
+
+    await power_save.async_update()
+    first_task = device._switches_task
+    await sounds.async_update()
+    second_task = device._switches_task
+
+    await started.wait()
+
+    assert first_task is not None
+    assert first_task is second_task
+    assert calls == 1
+    assert hass.created_tasks == []
+    assert len(hass.background_tasks) == 1
+
+    await device.cancel_switches_update()
+
+    assert device._switches_task is None
+    assert first_task.cancelled()
+
+
+async def test_switches_update_exception_is_contained_and_reschedulable():
+    hass = FakeHass()
+    device = make_device(hass)
+    calls = 0
+
+    async def failing_switches_update():
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("switches failed")
+
+    device.update_switches = failing_switches_update
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
+    # A monitor frame has confirmed the machine is awake
+    await device._process_raw_data(None, make_monitor_packet(7))
+
+    device.schedule_switches_update()
+    first_task = device._switches_task
+    assert first_task is not None
+    await first_task
+
+    assert first_task.done()
+    assert not first_task.cancelled()
+    assert calls == 1
+
+    device.schedule_switches_update()
+    second_task = device._switches_task
+    assert second_task is not None and second_task is not first_task
+    await second_task
+
+    assert calls == 2
+    assert len(hass.background_tasks) == 2
+
+
+async def test_standby_pauses_repeated_statistics_and_switches_polls():
+    """Standby skips 0x95 switches and limits 0xA2 to one catch-up poll."""
+    hass = FakeHass()
+    device = make_device(hass)
+    device.connected = True
+
+    sent = []
+
+    async def fake_send(message, retries=3):
+        sent.append(message[2])
+        # Return False on 0xA2 so update_statistics stops after one range
+        return message[2] != 0xA2
+
+    device.send_command = fake_send
+
+    # Enter standby via a CRC-valid 0x75 frame (status=0)
+    await device._process_raw_data(None, make_monitor_packet(0))
+    assert device.switches.is_on is False
+    assert device._in_standby is True
+
+    # In standby, statistics gets one catch-up poll; switches are skipped
+    device._last_stats_request = time.monotonic() - 61
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
+    device.schedule_switches_update()
+    await device.update_switches()
+    await device.update_statistics()
+    assert device._switches_task is None
+    assert sent == [0xA2]
+
+    # Subsequent standby polls must be skipped (both scheduled and direct)
+    device._last_stats_request = time.monotonic() - 61
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
+    device.schedule_statistics_update()
+    device.schedule_switches_update()
+    await device.update_statistics()
+    await device.update_switches()
+    assert device._statistics_task is None
+    assert device._switches_task is None
+    assert sent == [0xA2]
+
+    # Machine wakes up via CRC-valid 0x75 frame (status=7)
+    await device._process_raw_data(None, make_monitor_packet(7))
+    assert device.switches.is_on is True
+    assert device._in_standby is False
+
+    device._last_stats_request = time.monotonic() - 61
+    device._last_switches_request = (
+        time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
+    )
+    await device.update_statistics()
+    await device.update_switches()
+    assert sent == [0xA2, 0xA2, 0x95]
+
+
+async def test_switches_wait_for_first_monitor_frame():
+    """No 0x95 read before a monitor frame says the machine is awake.
+
+    Right after start-up the state is unknown: the machine may already be
+    in standby, so the settings read waits for the first 0x75 frame.
+    Statistics keep their previous behaviour.
+    """
+    hass = FakeHass()
+    device = make_device(hass)
+    device.connected = True
+    assert device._in_standby is None
+
+    sent = []
+
+    async def fake_send(message, retries=3):
+        sent.append(message[2])
+        return message[2] != 0xA2
+
+    device.send_command = fake_send
+
+    device.schedule_switches_update()
+    await device.update_switches()
+    assert device._switches_task is None
+    assert sent == []
+
+    await device.update_statistics()
+    assert sent == [0xA2]
+
+    await device._process_raw_data(None, make_monitor_packet(7))
+    assert device._in_standby is False
+
+    await device.update_switches()
+    assert sent == [0xA2, 0x95]
+
+
+async def test_get_device_name_drops_client_on_bleak_error_and_timeout():
+    """get_device_name must drop the stale BLE client on connection errors."""
+
+    class ErrorNameClient:
+        def __init__(self, write_error):
+            self.is_connected = True
+            self.write_error = write_error
+            self.disconnect_calls = 0
+
+        async def read_gatt_char(self, _characteristic):
+            return b"TEST"
+
+        async def write_gatt_char(self, _characteristic, _message):
+            raise self.write_error
+
+        async def disconnect(self):
+            self.disconnect_calls += 1
+            self.is_connected = False
+
+    for err in (
+        BleakError("Characteristic 00035b03-58e6-07dd-021a was not found!"),
+        TimeoutError("gatt write timed out"),
+    ):
+        device = make_device()
+        device.connected = True
+        client = ErrorNameClient(err)
+
+        async def fake_connect(c=client):
+            device._client = c
+
+        device._connect = fake_connect
+        await device.get_device_name()
+
+        assert device.connected is False
+        assert device._client is None
+        assert client.disconnect_calls == 1
+
+
+async def test_get_device_name_drops_client_on_cancellation():
+    """get_device_name must drop the BLE client when cancelled mid-I/O."""
+
+    class CancelledWriteClient:
+        is_connected = True
+
+        def __init__(self):
+            self.disconnect_calls = 0
+
+        async def read_gatt_char(self, _characteristic):
+            return b"TEST"
+
+        async def write_gatt_char(self, _characteristic, _message):
+            raise asyncio.CancelledError
+
+        async def disconnect(self):
+            self.disconnect_calls += 1
+            self.is_connected = False
+
+    device = make_device()
+    device.connected = True
+    client = CancelledWriteClient()
+
+    async def fake_connect():
+        device._client = client
+
+    device._connect = fake_connect
+
+    cancelled = False
+    try:
+        await device.get_device_name()
+    except asyncio.CancelledError:
+        cancelled = True
+
+    assert cancelled is True
+    assert device.connected is False
+    assert device._client is None
+    assert client.disconnect_calls == 1
+
+
+async def test_send_command_handles_write_timeout_and_drops_client():
+    """TimeoutError on write_gatt_char drops client cleanly like BleakError."""
+
+    class TimeoutWriteClient:
+        is_connected = True
+
+        def __init__(self):
+            self.writes = []
+            self.disconnect_calls = 0
+
+        async def write_gatt_char(self, _characteristic, message):
+            self.writes.append(bytes(message))
+            raise TimeoutError("write timed out")
+
+        async def disconnect(self):
+            self.disconnect_calls += 1
+
+    original_sleep = device_module.asyncio.sleep
+
+    async def no_sleep(_delay):
+        return None
+
+    device_module.asyncio.sleep = no_sleep
+    try:
+        # Read command retries and drops the client on each TimeoutError
+        device = make_device()
+        client = TimeoutWriteClient()
+
+        async def reconnect():
+            device._client = client
+
+        device._connect = reconnect
+        result = await device.send_command(
+            list(BYTES_STATISTICS_COMMAND), retries=2
+        )
+        assert result is False
+        assert len(client.writes) == 2
+        assert client.disconnect_calls == 2
+        assert device._client is None
+
+        # Beverage start must not be replayed after a write TimeoutError
+        device2 = make_device()
+        client2 = TimeoutWriteClient()
+
+        async def reconnect2():
+            device2._client = client2
+
+        device2._connect = reconnect2
+        result2 = await device2.send_command(list(COFFE_ON), retries=3)
+        assert result2 is False
+        assert len(client2.writes) == 1
+        assert client2.disconnect_calls == 1
+        assert device2._client is None
+    finally:
+        device_module.asyncio.sleep = original_sleep
+
+
 async def run_tests():
     await test_missing_device_raises_device_not_visible()
     await test_switched_off_machine_logs_no_warning()
@@ -948,6 +1271,14 @@ async def run_tests():
     await test_failed_statistics_attempt_is_throttled()
     await test_statistics_update_exception_is_contained_and_reschedulable()
     await test_statistics_schedule_respects_throttle()
+
+    await test_switches_task_deduplicates_and_cancels()
+    await test_switches_update_exception_is_contained_and_reschedulable()
+    await test_standby_pauses_repeated_statistics_and_switches_polls()
+    await test_switches_wait_for_first_monitor_frame()
+    await test_get_device_name_drops_client_on_bleak_error_and_timeout()
+    await test_get_device_name_drops_client_on_cancellation()
+    await test_send_command_handles_write_timeout_and_drops_client()
 
     print(
         "[SUCCESS] BLE lifecycle regressions "
