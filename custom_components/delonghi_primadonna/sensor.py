@@ -350,18 +350,17 @@ class DelongiPrimadonnaUtilitySensor(DelongiPrimadonnaStatisticsSensor):
     @property
     def native_value(self):
         """Return the current period usage."""
-        total_value = super().native_value
-        if total_value is None:
-            return None
-
+        total_value = self.device.statistics.get(self._param_id)
         current_period = self._current_period_id
+        if total_value is None:
+            if self._last_period_id == current_period:
+                return self._attr_native_value
+            return None
 
         # Initialize or reset if period changed or start value is missing
         if self._last_period_id != current_period or self._start_value is None:
             self._start_value = total_value
             self._last_period_id = current_period
-            # Trigger state save to persist start_value and last_period_id
-            self.async_write_ha_state()
             return 0
 
         return round(max(0, total_value - self._start_value), 2)
