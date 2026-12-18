@@ -956,6 +956,8 @@ async def test_switches_task_deduplicates_and_cancels():
     device._last_switches_request = (
         time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
     )
+    # A monitor frame has confirmed the machine is awake
+    await device._process_raw_data(None, make_monitor_packet(7))
 
     power_save = DelongiPrimadonnaPowerSaveSwitch(device, hass)
     sounds = DelongiPrimadonnaSoundsSwitch(device, hass)
@@ -993,6 +995,8 @@ async def test_switches_update_exception_is_contained_and_reschedulable():
     device._last_switches_request = (
         time.monotonic() - SWITCHES_UPDATE_INTERVAL - 1
     )
+    # A monitor frame has confirmed the machine is awake
+    await device._process_raw_data(None, make_monitor_packet(7))
 
     device.schedule_switches_update()
     first_task = device._switches_task
@@ -1068,6 +1072,41 @@ async def test_standby_pauses_repeated_statistics_and_switches_polls():
     await device.update_statistics()
     await device.update_switches()
     assert sent == [0xA2, 0xA2, 0x95]
+
+
+async def test_switches_wait_for_first_monitor_frame():
+    """No 0x95 read before a monitor frame says the machine is awake.
+
+    Right after start-up the state is unknown: the machine may already be
+    in standby, so the settings read waits for the first 0x75 frame.
+    Statistics keep their previous behaviour.
+    """
+    hass = FakeHass()
+    device = make_device(hass)
+    device.connected = True
+    assert device._in_standby is None
+
+    sent = []
+
+    async def fake_send(message, retries=3):
+        sent.append(message[2])
+        return message[2] != 0xA2
+
+    device.send_command = fake_send
+
+    device.schedule_switches_update()
+    await device.update_switches()
+    assert device._switches_task is None
+    assert sent == []
+
+    await device.update_statistics()
+    assert sent == [0xA2]
+
+    await device._process_raw_data(None, make_monitor_packet(7))
+    assert device._in_standby is False
+
+    await device.update_switches()
+    assert sent == [0xA2, 0x95]
 
 
 async def test_get_device_name_drops_client_on_bleak_error_and_timeout():
@@ -1236,6 +1275,7 @@ async def run_tests():
     await test_switches_task_deduplicates_and_cancels()
     await test_switches_update_exception_is_contained_and_reschedulable()
     await test_standby_pauses_repeated_statistics_and_switches_polls()
+    await test_switches_wait_for_first_monitor_frame()
     await test_get_device_name_drops_client_on_bleak_error_and_timeout()
     await test_get_device_name_drops_client_on_cancellation()
     await test_send_command_handles_write_timeout_and_drops_client()

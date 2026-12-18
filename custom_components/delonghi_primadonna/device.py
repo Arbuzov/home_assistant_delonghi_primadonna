@@ -370,7 +370,8 @@ class DelongiPrimadonna:
         self._switches_raw: int | None = None
         self._last_switches_request: float | None = None
         self._switches_task: asyncio.Task | None = None
-        self._in_standby = False
+        # None until the first monitor frame (0x75/0x70) reports the state
+        self._in_standby: bool | None = None
         self._stats_polled_in_standby = False
         self._statistics_task: asyncio.Task | None = None
         self._status_task: asyncio.Task | None = None
@@ -540,8 +541,11 @@ class DelongiPrimadonna:
             pass
 
     def schedule_switches_update(self) -> None:
-        """Schedule a settings switch read (0x95) when needed."""
-        if self._in_standby:
+        """Schedule a settings switch read (0x95) when needed.
+
+        Only while a monitor frame has confirmed the machine is awake.
+        """
+        if self._in_standby is not False:
             return
 
         task = self._switches_task
@@ -718,8 +722,12 @@ class DelongiPrimadonna:
         _LOGGER.debug('Settings parameter 0x3f = 0x%02x', raw)
 
     async def update_switches(self) -> None:
-        """Request the settings parameter with throttling."""
-        if self._in_standby:
+        """Request the settings parameter with throttling.
+
+        Skipped until a monitor frame confirms the machine is awake, so
+        standby (or a not yet known state) keeps the last known values.
+        """
+        if self._in_standby is not False:
             return
         current_time = time.monotonic()
         if (
