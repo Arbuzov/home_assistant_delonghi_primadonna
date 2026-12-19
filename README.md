@@ -52,11 +52,14 @@ Copy all files from this repository in custom_components/delonghi_primadonna to 
 
 ## Configuration
 
-1. In Home Assistant, go to **Settings → Devices & services → Add integration**
-   and search for **DeLonghi BLE**, or use the setup button above.
-2. Enter a name for the machine, its Bluetooth MAC address, and its model.
-   If several models share a name, use the product code shown in the list
-   to select the matching one.
+1. Go to **Settings → Devices & services** in Home Assistant. If your machine
+   appears under **Discovered**, start setup from that entry. The Bluetooth
+   discovery flow fills in the machine's MAC address for you.
+   For manual setup, choose **Add integration** and search for **DeLonghi BLE**,
+   or use the setup button above.
+2. Confirm or enter the machine name, Bluetooth MAC address and model.
+   If several models share a name, match the machine type on the rating plate
+   to the type shown in the list when available, or check the product code.
 3. To update the settings later, open the options for the integration entry.
 
 ![Charts](./images/v1.17.18_image_1.jpg)
