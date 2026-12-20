@@ -229,42 +229,40 @@ class DelongiPrimadonnaTimeSyncSwitch(
         """Return the category of the entity."""
         return EntityCategory.CONFIG
 
-    # Set when a sync is due but the machine is in standby.
-    _sync_pending = False
+    # The sync in flight, if any; there is never more than one.
+    _sync_task = None
 
     async def async_update(self) -> None:
         """Re-sync the clock once a day while enabled.
 
-        A machine in standby does not answer the clock command (it drew
-        no reply for the full timeout), so a due sync waits until the
-        machine is awake and goes out on the first poll after that.
+        A machine in standby does not answer the clock command, and one
+        that is shutting down is about to be in standby. So a due sync
+        stays due until the machine is awake and goes out on the first
+        poll after that.
         """
         if not self.device.sync_time:
             return
-        now = time.monotonic()
-        if (
-            not self._sync_pending
-            and now - self.device.last_time_sync < 24 * 3600
-        ):
+        if self._sync_task is not None and not self._sync_task.done():
             return
-        if not self.device.switches.is_on:
-            self._sync_pending = True
+        if time.monotonic() < self.device.next_time_sync:
             return
-        self._sync_pending = False
-        self.device.last_time_sync = now
-        self.hass.async_create_task(self._sync_clock())
+        if not self.device.is_awake:
+            return
+        self._sync_task = self.hass.async_create_task(self._sync_clock())
 
     async def _sync_clock(self) -> None:
-        """Set the clock; if nothing came back, try again in an hour."""
-        if not await self.device.set_time(datetime.datetime.now()):
-            # Due again by the daily rule one hour after this attempt, so
-            # a machine that never answers is not asked on every poll.
-            self.device.last_time_sync -= 23 * 3600
+        """Set the clock; if it was not confirmed, try again in an hour."""
+        wait = 3600
+        try:
+            if await self.device.set_time(datetime.datetime.now()):
+                wait = 24 * 3600
+        finally:
+            self.device.next_time_sync = time.monotonic() + wait
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable time sync and set the clock now, or once awake."""
         self.device.sync_time = True
-        self._sync_pending = True
+        self.device.next_time_sync = 0.0
         await self.async_update()
 
     async def async_turn_off(self, **kwargs: Any) -> None:

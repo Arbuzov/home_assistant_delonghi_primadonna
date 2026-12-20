@@ -206,6 +206,11 @@ class BeverageNotify:
         self.description = str(description)
 
 
+# Seconds the clock reply may trail the frame that ended the command wait
+# (measured 139-267 ms after the write).
+CLOCK_REPLY_TIMEOUT = 2
+
+
 class DeviceSwitches:
     """All binary switches for the device"""
 
@@ -329,7 +334,10 @@ class DelongiPrimadonna:
         self.sync_time = False
         self.is_dispensing = False
         self.dispensing_percentage = 0
-        self.last_time_sync = 0.0
+        # Monotonic time from which the next clock sync is due
+        self.next_time_sync = 0.0
+        self.is_awake = False
+        self._clock_reply = asyncio.Event()
         self._lock = asyncio.Lock()
         self._rx_buffer = bytearray()
         self._response_event = None
@@ -734,6 +742,8 @@ class DelongiPrimadonna:
                 )
         elif answer_id == 0x95:
             self._handle_parameter_data(value)
+        elif answer_id == 0xE2:
+            self._clock_reply.set()
 
         if (
             self._response_event is not None
@@ -780,6 +790,9 @@ class DelongiPrimadonna:
         self.dispensing_percentage = (
             monitor_data.percentage if self.is_dispensing else 0
         )
+
+        # Neither in standby nor shutting down
+        self.is_awake = monitor_data.status not in (0, 2)
 
         # Nozzle state (only present in v2 / 0x75 packets)
         if monitor_data.nozzle_state != -1:
@@ -976,12 +989,23 @@ class DelongiPrimadonna:
     async def set_time(self, dt: datetime) -> bool:
         """Set device clock from provided datetime.
 
-        Returns send_command's result: False means no frame came back.
+        Returns whether the machine answered the clock command. Any frame
+        ends the wait in send_command, so a status notification can get
+        there first; the clock reply then has a moment to follow.
         """
         packet = BYTES_TIME_COMMAND.copy()
         packet[4] = dt.hour & 0xFF
         packet[5] = dt.minute & 0xFF
-        return await self.send_command(packet)
+        self._clock_reply.clear()
+        if not await self.send_command(packet):
+            return False
+        try:
+            await asyncio.wait_for(
+                self._clock_reply.wait(), timeout=CLOCK_REPLY_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            return False
+        return True
 
     def profile_name(self, profile_id: int | None) -> str | None:
         """Return the name for a profile id, or None if unknown."""
