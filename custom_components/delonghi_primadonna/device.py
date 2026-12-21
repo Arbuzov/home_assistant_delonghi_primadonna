@@ -385,7 +385,10 @@ class DelongiPrimadonna:
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
         self.statistics: dict[int, int | float] = {}
-        self._last_stats_request = 0.0
+        # Never requested yet. Not 0.0: time.monotonic() counts from host
+        # boot, so right after a reboot 0.0 would throttle the first batch
+        # for up to one statistics interval.
+        self._last_stats_request = float('-inf')
         self._stats_lock = asyncio.Lock()
         self._switches_raw: int | None = None
         self._last_switches_request = 0.0
