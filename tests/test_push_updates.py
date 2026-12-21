@@ -17,6 +17,7 @@ sys.path.append(
 )
 
 import delonghi_primadonna.device as device_module  # noqa: E402
+from bleak.exc import BleakError  # noqa: E402
 from delonghi_primadonna.binary_sensor import \
     DelongiPrimadonnaDispensingSensor  # noqa: E402
 from delonghi_primadonna.const import DEBUG  # noqa: E402
@@ -53,6 +54,17 @@ class RecordingClient:
 
     async def write_gatt_char(self, _characteristic, message):
         self.writes.append(bytes(message))
+
+
+class FailingClient(RecordingClient):
+    """Every write fails after it has started going out."""
+
+    async def write_gatt_char(self, _characteristic, message):
+        self.writes.append(bytes(message))
+        raise BleakError("lost")
+
+    async def disconnect(self):
+        return None
 
 
 class Clock:
@@ -123,10 +135,21 @@ async def test_unrelated_frame_does_not_notify():
     calls = []
     device.add_listener(lambda: calls.append(1))
 
-    # A profile change reply carries no entity state of its own.
-    await device._handle_data(None, bytes([0xD0, 0x07, 0xA9, 0xF0, 1, 0,
+    # A beverage command's reply carries no entity state of its own.
+    await device._handle_data(None, bytes([0xD0, 0x07, 0x83, 0xF0, 1, 1,
                                            0, 0]))
     assert calls == []
+
+
+async def test_profile_replies_notify():
+    """The profile select shows the active profile and the names."""
+    device = make_device()
+    calls = []
+    device.add_listener(lambda: calls.append(device.active_profile_id))
+
+    await device._handle_data(None, bytes([0xD0, 0x07, 0xA9, 0xF0, 3, 0,
+                                           0, 0]))
+    assert calls == [3]
 
 
 async def test_failing_listener_does_not_stop_the_others():
@@ -161,16 +184,35 @@ async def test_entity_writes_its_state_on_device_update():
     assert written == [True]
 
 
-async def test_beverage_start_requests_fast_status(monkeypatch):
+async def test_beverage_start_starts_fast_status(monkeypatch):
     monkeypatch.setattr("asyncio.wait_for", no_reply)
+    monkeypatch.setattr(device_module, "FAST_STATUS_INTERVAL", 3600)
     clock = Clock()
     monkeypatch.setattr(device_module, "time",
                         SimpleNamespace(monotonic=clock))
-    device = make_device(client=RecordingClient())
+    hass = FakeHass()
+    device = make_device(hass, client=RecordingClient())
 
     await device.send_command(RISTRETTO_START, retries=1)
 
     assert device._fast_status_until == clock.now + FAST_STATUS_AFTER_START
+    assert device._fast_status_task is not None
+    assert not device._fast_status_task.done()
+    await device.cancel_status_update()
+
+
+async def test_failed_beverage_start_still_starts_fast_status(monkeypatch):
+    """A start that failed partway is not resent, but may still pour."""
+    monkeypatch.setattr("asyncio.wait_for", no_reply)
+    monkeypatch.setattr(device_module, "FAST_STATUS_INTERVAL", 3600)
+    hass = FakeHass()
+    device = make_device(hass, client=FailingClient())
+
+    assert await device.send_command(RISTRETTO_START, retries=3) is False
+
+    assert device._fast_status_task is not None
+    assert not device._fast_status_task.done()
+    await device.cancel_status_update()
 
 
 async def test_other_commands_do_not_request_fast_status(monkeypatch):
@@ -183,19 +225,24 @@ async def test_other_commands_do_not_request_fast_status(monkeypatch):
     assert device._fast_status_until == 0.0
 
 
-async def test_dispensing_frame_requests_fast_status(monkeypatch):
+async def test_dispensing_frame_starts_fast_status(monkeypatch):
     """Beverages started at the machine or in the app are covered too."""
+    monkeypatch.setattr(device_module, "FAST_STATUS_INTERVAL", 3600)
     clock = Clock()
     monkeypatch.setattr(device_module, "time",
                         SimpleNamespace(monotonic=clock))
-    device = make_device()
+    hass = FakeHass()
+    device = make_device(hass)
 
     await device._handle_data(None, monitor_v2(7))
     assert device._fast_status_until == 0.0
+    assert device._fast_status_task is None
 
     await device._handle_data(None, monitor_v2(7, 4, 50))
     assert (device._fast_status_until
             == clock.now + FAST_STATUS_AFTER_DISPENSING)
+    assert not device._fast_status_task.done()
+    await device.cancel_status_update()
 
 
 async def test_dispensing_does_not_shorten_the_start_window(monkeypatch):
@@ -238,6 +285,9 @@ async def test_fast_status_polls_until_the_window_ends(monkeypatch):
     assert len(hass.background_tasks) == 1
     # The slow poll counts the fast ones and does not add one right after.
     assert device._last_status_request == 1008.0
+    device.schedule_status_update()
+    assert device._status_task is None
+    assert len(hass.background_tasks) == 1
 
 
 async def test_fast_status_is_cancelled_on_unload(monkeypatch):
@@ -254,3 +304,15 @@ async def test_fast_status_is_cancelled_on_unload(monkeypatch):
     assert task.cancelled()
     assert device._fast_status_task is None
     assert device._fast_status_until == 0.0
+
+
+async def test_no_fast_status_after_unload(monkeypatch):
+    """A dispensing frame that lands during unload starts nothing."""
+    hass = FakeHass()
+    device = make_device(hass)
+
+    await device.cancel_status_update()
+    await device._handle_data(None, monitor_v2(7, 4, 50))
+
+    assert device._fast_status_task is None
+    assert hass.background_tasks == []

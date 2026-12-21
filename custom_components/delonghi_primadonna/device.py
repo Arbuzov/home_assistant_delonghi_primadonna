@@ -384,6 +384,7 @@ class DelongiPrimadonna:
         self._last_status_request: float | None = None
         self._fast_status_task: asyncio.Task | None = None
         self._fast_status_until = 0.0
+        self._status_closed = False
         self._listeners: list[Callable[[], None]] = []
         self._initialization_task: asyncio.Task | None = None
         machine = get_machine_model(self.product_code)
@@ -521,9 +522,13 @@ class DelongiPrimadonna:
     def _request_fast_status(self, seconds: float) -> None:
         """Request the status every FAST_STATUS_INTERVAL for ``seconds``.
 
-        Extends a window that is already running. Without a Home Assistant
-        instance (tests that build a bare device) there is nothing to run.
+        Extends a window that is already running. Does nothing once
+        cancel_status_update has run, so a frame that lands during unload
+        cannot start polling again. Without a Home Assistant instance
+        (tests that build a bare device) there is nothing to run.
         """
+        if self._status_closed:
+            return
         self._fast_status_until = max(
             self._fast_status_until, time.monotonic() + seconds
         )
@@ -563,7 +568,11 @@ class DelongiPrimadonna:
             _LOGGER.exception("Status update failed")
 
     async def cancel_status_update(self) -> None:
-        """Cancel and wait for pending status updates, fast ones too."""
+        """Cancel and wait for pending status updates, fast ones too.
+
+        Called on unload. No fast status window opens after it.
+        """
+        self._status_closed = True
         tasks = (self._status_task, self._fast_status_task)
         self._status_task = None
         self._fast_status_task = None
@@ -888,7 +897,7 @@ class DelongiPrimadonna:
         elif answer_id == 0x95:
             self._handle_parameter_data(value)
 
-        if answer_id in (0x70, 0x75, 0x95) or (
+        if answer_id in (0x70, 0x75, 0x95, 0xA4, 0xA9) or (
             answer_id == 0xA2 and statistics_response_matches
         ):
             self._notify_listeners()
@@ -1282,7 +1291,9 @@ class DelongiPrimadonna:
                     await self._drop_client()
                     if written and _is_beverage_start(message_to_send):
                         # The machine may already have the whole frame, and a
-                        # beverage start is not safe to repeat
+                        # beverage start is not safe to repeat. If it does
+                        # pour, see it as quickly as after a clean write.
+                        self._request_fast_status(FAST_STATUS_AFTER_START)
                         _LOGGER.warning(
                             'Not retrying the %s command: a write failed '
                             'after sending began, so the machine may '
