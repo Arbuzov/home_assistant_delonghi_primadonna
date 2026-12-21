@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from binascii import crc_hqx, hexlify
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntFlag
@@ -51,6 +52,17 @@ STATUS_UPDATE_INTERVAL = 25
 # Longest a status request may take before it is abandoned, so a BLE call
 # that never returns cannot block every later poll.
 STATUS_UPDATE_TIMEOUT = 20
+# While a beverage is being made the status is requested this often (s),
+# so its end is seen in seconds rather than at the next 30 s entity poll.
+FAST_STATUS_INTERVAL = 5
+# How long (s) to keep the fast status requests going after a beverage
+# start is sent. A start is not visible straight away: the machine grinds
+# or heats the milk first, which took up to 60 s on a Maestosa.
+FAST_STATUS_AFTER_START = 90
+# How long (s) to keep them going after the last frame that showed the
+# machine dispensing, so a pause between the milk and the coffee of one
+# beverage does not drop back to the slow poll.
+FAST_STATUS_AFTER_DISPENSING = 20
 
 
 class DeviceNotVisible(BleakError):
@@ -370,6 +382,9 @@ class DelongiPrimadonna:
         self._statistics_task: asyncio.Task | None = None
         self._status_task: asyncio.Task | None = None
         self._last_status_request: float | None = None
+        self._fast_status_task: asyncio.Task | None = None
+        self._fast_status_until = 0.0
+        self._listeners: list[Callable[[], None]] = []
         self._initialization_task: asyncio.Task | None = None
         machine = get_machine_model(self.product_code)
         self.model = (
@@ -478,6 +493,59 @@ class DelongiPrimadonna:
             "delonghi status update",
         )
 
+    def add_listener(
+        self, update_callback: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Call ``update_callback`` whenever the machine sends new data.
+
+        Entities use this to write their state as soon as a status,
+        statistics or settings reply arrives, instead of waiting for
+        their own next poll. Returns a function that removes it again.
+        """
+        self._listeners.append(update_callback)
+
+        def remove_listener() -> None:
+            if update_callback in self._listeners:
+                self._listeners.remove(update_callback)
+
+        return remove_listener
+
+    def _notify_listeners(self) -> None:
+        """Tell every listener that the device state changed."""
+        for update_callback in list(self._listeners):
+            try:
+                update_callback()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Error in a device update listener")
+
+    def _request_fast_status(self, seconds: float) -> None:
+        """Request the status every FAST_STATUS_INTERVAL for ``seconds``.
+
+        Extends a window that is already running. Without a Home Assistant
+        instance (tests that build a bare device) there is nothing to run.
+        """
+        self._fast_status_until = max(
+            self._fast_status_until, time.monotonic() + seconds
+        )
+        task = self._fast_status_task
+        if (task is not None and not task.done()) or self._hass is None:
+            return
+        self._fast_status_task = self._hass.async_create_background_task(
+            self._run_fast_status(),
+            "delonghi fast status update",
+        )
+
+    async def _run_fast_status(self) -> None:
+        """Request the status often until the fast window runs out."""
+        while True:
+            await asyncio.sleep(FAST_STATUS_INTERVAL)
+            if time.monotonic() >= self._fast_status_until:
+                return
+            # Counts as a poll, so the 30 s entity poll does not add one
+            # straight after it.
+            self._last_status_request = time.monotonic()
+            await self._run_status_update()
+
     async def _run_status_update(self) -> None:
         """Run a managed status update."""
         try:
@@ -495,18 +563,20 @@ class DelongiPrimadonna:
             _LOGGER.exception("Status update failed")
 
     async def cancel_status_update(self) -> None:
-        """Cancel and wait for a pending status update."""
-        task = self._status_task
+        """Cancel and wait for pending status updates, fast ones too."""
+        tasks = (self._status_task, self._fast_status_task)
         self._status_task = None
+        self._fast_status_task = None
+        self._fast_status_until = 0.0
 
-        if task is None or task.done():
-            return
-
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            if task is None or task.done():
+                continue
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     async def _run_statistics_update(self) -> None:
         """Run a managed statistics update."""
@@ -818,6 +888,11 @@ class DelongiPrimadonna:
         elif answer_id == 0x95:
             self._handle_parameter_data(value)
 
+        if answer_id in (0x70, 0x75, 0x95) or (
+            answer_id == 0xA2 and statistics_response_matches
+        ):
+            self._notify_listeners()
+
         if (
             self._response_event is not None
             and not self._response_event.is_set()
@@ -863,6 +938,9 @@ class DelongiPrimadonna:
         self.dispensing_percentage = (
             monitor_data.percentage if self.is_dispensing else 0
         )
+        if self.is_dispensing:
+            # Also covers beverages started at the machine or in the app.
+            self._request_fast_status(FAST_STATUS_AFTER_DISPENSING)
 
         # Nozzle state (only present in v2 / 0x75 packets)
         if monitor_data.nozzle_state != -1:
@@ -1157,6 +1235,10 @@ class DelongiPrimadonna:
                                 await self._client.write_gatt_char(
                                     CONTROLL_CHARACTERISTIC,
                                     data[start:start + step],
+                                )
+                            if _is_beverage_start(message_to_send):
+                                self._request_fast_status(
+                                    FAST_STATUS_AFTER_START
                                 )
                         except BaseException as error:
                             if (len(data) > step

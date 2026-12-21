@@ -1,4 +1,4 @@
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 
 from .const import DOMAIN
@@ -18,6 +18,23 @@ class DelonghiDeviceEntity:
         )
         self.device: DelongiPrimadonna = delongh_device
         self.hass = hass
+
+    async def async_added_to_hass(self) -> None:
+        """Write the state as soon as the machine sends new data.
+
+        The entities are still polled, since the polls are what ask the
+        machine for its status, but the reply no longer waits for the
+        entity's next poll to show up.
+        """
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self.device.add_listener(self._handle_device_update)
+        )
+
+    @callback
+    def _handle_device_update(self) -> None:
+        """Write the current state after the device got new data."""
+        self.async_write_ha_state()
 
     @property
     def device_info(self):
