@@ -25,7 +25,7 @@ import delonghi_primadonna.device as device_module  # noqa: E402
 from delonghi_primadonna.device import (  # noqa: E402
     DEFAULT_STATISTICS_INTERVAL, MAX_STATISTICS_INTERVAL,
     MIN_STATISTICS_INTERVAL, STATISTICS_RANGE_BACKOFF,
-    STATISTICS_RANGE_MAX_BACKOFF, STATISTICS_RANGES, DelongiPrimadonna)
+    STATISTICS_RANGE_MAX_BACKOFF, DelongiPrimadonna)
 from delonghi_primadonna import config_flow  # noqa: E402
 from homeassistant import config_entries  # noqa: E402
 
@@ -35,7 +35,9 @@ CONFIG = {
     "name": "TEST",
 }
 
-ALL_STARTS = [start for start, _count in STATISTICS_RANGES]
+# Spelled out rather than derived from STATISTICS_RANGES, so a range
+# dropped from the table by mistake fails the tests.
+ALL_STARTS = [100, 110, 3000, 3017, 3077]
 
 
 class FakeHass:
@@ -58,7 +60,8 @@ async def no_sleep(_delay):
 
 async def run_batch(device):
     """Run one statistics batch, ignoring the throttle and the 0.3 s gaps."""
-    device._last_stats_request = 0.0
+    # Relative to now: time.monotonic() may be close to 0 on a fresh host.
+    device._last_stats_request = time.monotonic() - 10 ** 6
     original_sleep = device_module.asyncio.sleep
     device_module.asyncio.sleep = no_sleep
     try:
@@ -179,15 +182,48 @@ async def test_statistics_interval_is_used_and_clamped():
     assert device.statistics_interval == DEFAULT_STATISTICS_INTERVAL
 
 
-async def test_schedule_statistics_respects_interval():
+def stub_statistics_update(device, runs):
+    """Replace the batch so scheduling can be tested without BLE."""
+
+    async def update_statistics():
+        runs.append(time.monotonic())
+
+    device.update_statistics = update_statistics
+
+
+async def test_schedule_statistics_respects_configured_interval():
     hass = FakeHass()
     device = make_device(hass)
-    device.set_statistics_interval(900)
-    device._last_stats_request = time.monotonic() - 120
+    runs = []
+    stub_statistics_update(device, runs)
+    # Not the default, so a hard-coded threshold would be caught.
+    device.set_statistics_interval(300)
 
+    device._last_stats_request = time.monotonic() - 240
     device.schedule_statistics_update()
-
     assert hass.background_tasks == []
+
+    device._last_stats_request = time.monotonic() - 360
+    device.schedule_statistics_update()
+    await asyncio.gather(*hass.background_tasks)
+    assert len(runs) == 1
+
+
+async def test_first_batch_is_not_throttled_by_host_uptime():
+    hass = FakeHass()
+    device = make_device(hass)
+    runs = []
+    stub_statistics_update(device, runs)
+
+    original_monotonic = device_module.time.monotonic
+    device_module.time.monotonic = lambda: 5.0  # host booted 5 s ago
+    try:
+        device.schedule_statistics_update()
+    finally:
+        device_module.time.monotonic = original_monotonic
+    await asyncio.gather(*hass.background_tasks)
+
+    assert len(runs) == 1
 
 
 async def test_options_flow_is_registered():
