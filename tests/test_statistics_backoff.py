@@ -1,0 +1,230 @@
+"""Regression tests for the statistics back-off and interval option.
+
+Background: a PrimaDonna Class (ECAM556.75.MS) stopped answering the
+statistics range that starts at parameter 100. The batch aborted on that
+first range every minute, so no counter updated any more, and every attempt
+logged a timeout warning.
+"""
+
+import asyncio
+import os
+import sys
+import time
+
+sys.path.append(
+    os.path.abspath(
+        os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "custom_components",
+        )
+    )
+)
+
+import delonghi_primadonna.device as device_module  # noqa: E402
+from delonghi_primadonna.device import (  # noqa: E402
+    DEFAULT_STATISTICS_INTERVAL, MAX_STATISTICS_INTERVAL,
+    MIN_STATISTICS_INTERVAL, STATISTICS_RANGE_BACKOFF,
+    STATISTICS_RANGE_MAX_BACKOFF, STATISTICS_RANGES, DelongiPrimadonna)
+from delonghi_primadonna import config_flow  # noqa: E402
+from homeassistant import config_entries  # noqa: E402
+
+CONFIG = {
+    "mac": "00:11:22:33:44:55",
+    "model": "TEST",
+    "name": "TEST",
+}
+
+ALL_STARTS = [start for start, _count in STATISTICS_RANGES]
+
+
+class FakeHass:
+    def __init__(self):
+        self.background_tasks = []
+
+    def async_create_background_task(self, coro, _name):
+        task = asyncio.create_task(coro)
+        self.background_tasks.append(task)
+        return task
+
+
+def make_device(hass=None):
+    return DelongiPrimadonna(CONFIG, hass)
+
+
+async def no_sleep(_delay):
+    return None
+
+
+async def run_batch(device):
+    """Run one statistics batch, ignoring the throttle and the 0.3 s gaps."""
+    device._last_stats_request = 0.0
+    original_sleep = device_module.asyncio.sleep
+    device_module.asyncio.sleep = no_sleep
+    try:
+        await device.update_statistics()
+    finally:
+        device_module.asyncio.sleep = original_sleep
+
+
+def fake_statistics(device, calls, silent=(), link_down=False):
+    """Answer every range except those in ``silent``, which time out."""
+
+    async def get_statistics(start_index, count):
+        calls.append(start_index)
+        if link_down:
+            device._last_send_timed_out = False
+            return False
+        if start_index in silent:
+            device._last_send_timed_out = True
+            return False
+        device._last_send_timed_out = False
+        return True
+
+    device.get_statistics = get_statistics
+
+
+async def test_silent_range_no_longer_stops_the_batch():
+    device = make_device()
+    calls = []
+    fake_statistics(device, calls, silent={100})
+
+    await run_batch(device)
+
+    assert calls == ALL_STARTS
+
+
+async def test_link_failure_still_stops_the_batch():
+    device = make_device()
+    calls = []
+    fake_statistics(device, calls, link_down=True)
+
+    await run_batch(device)
+
+    assert calls == [100]
+
+
+async def test_silent_range_is_paused_after_two_timeouts():
+    device = make_device()
+    calls = []
+    fake_statistics(device, calls, silent={100})
+
+    await run_batch(device)
+    await run_batch(device)
+    calls.clear()
+    await run_batch(device)
+
+    assert 100 not in calls
+    assert calls == ALL_STARTS[1:]
+    remaining = device._range_paused_until[100] - time.monotonic()
+    assert STATISTICS_RANGE_BACKOFF - 5 < remaining <= (
+        STATISTICS_RANGE_BACKOFF
+    )
+
+
+async def test_pause_doubles_and_is_capped():
+    device = make_device()
+    for _ in range(2):
+        device._statistics_range_timed_out(100)
+    first = device._range_paused_until[100] - time.monotonic()
+    device._statistics_range_timed_out(100)
+    second = device._range_paused_until[100] - time.monotonic()
+    for _ in range(20):
+        device._statistics_range_timed_out(100)
+    capped = device._range_paused_until[100] - time.monotonic()
+
+    assert abs(second - 2 * first) < 5
+    assert STATISTICS_RANGE_MAX_BACKOFF - 5 < capped <= (
+        STATISTICS_RANGE_MAX_BACKOFF
+    )
+
+
+async def test_paused_range_is_retried_after_pause_and_reset_on_reply():
+    device = make_device()
+    calls = []
+    fake_statistics(device, calls, silent={100})
+    await run_batch(device)
+    await run_batch(device)
+
+    # Pause over, and the machine answers again.
+    device._range_paused_until[100] = time.monotonic() - 1
+    calls.clear()
+    fake_statistics(device, calls)
+    await run_batch(device)
+
+    assert calls == ALL_STARTS
+    assert 100 not in device._range_failures
+    assert 100 not in device._range_paused_until
+
+
+async def test_single_timeout_does_not_pause():
+    device = make_device()
+    device._statistics_range_timed_out(3000)
+
+    assert device._range_failures[3000] == 1
+    assert 3000 not in device._range_paused_until
+
+
+async def test_statistics_interval_is_used_and_clamped():
+    device = make_device()
+    assert device.statistics_interval == DEFAULT_STATISTICS_INTERVAL
+
+    device.set_statistics_interval(5)
+    assert device.statistics_interval == MIN_STATISTICS_INTERVAL
+    device.set_statistics_interval(10 ** 9)
+    assert device.statistics_interval == MAX_STATISTICS_INTERVAL
+    device.set_statistics_interval(1200.0)
+    assert device.statistics_interval == 1200
+    device.set_statistics_interval("nonsense")
+    assert device.statistics_interval == DEFAULT_STATISTICS_INTERVAL
+
+
+async def test_schedule_statistics_respects_interval():
+    hass = FakeHass()
+    device = make_device(hass)
+    device.set_statistics_interval(900)
+    device._last_stats_request = time.monotonic() - 120
+
+    device.schedule_statistics_update()
+
+    assert hass.background_tasks == []
+
+
+async def test_options_flow_is_registered():
+    """Home Assistant only offers options if the flow class overrides it."""
+    assert (
+        config_flow.ConfigFlow.async_get_options_flow
+        is not config_entries.ConfigFlow.async_get_options_flow
+    )
+    handler = config_flow.ConfigFlow.async_get_options_flow(None)
+    assert isinstance(handler, config_flow.OptionsFlowHandler)
+
+
+async def test_statistics_timeout_is_logged_at_debug(caplog):
+    device = make_device()
+    device.connected = True
+    device._client = type("C", (), {"is_connected": True})()
+
+    async def fake_write(*_args, **_kwargs):
+        return None
+
+    device._client.write_gatt_char = fake_write
+
+    original_wait_for = device_module.asyncio.wait_for
+
+    async def instant_timeout(awaitable, timeout):
+        if hasattr(awaitable, "close"):
+            awaitable.close()
+        raise asyncio.TimeoutError
+
+    device_module.asyncio.wait_for = instant_timeout
+    try:
+        with caplog.at_level("DEBUG", logger=device_module.__name__):
+            result = await device.get_statistics(100, 10)
+    finally:
+        device_module.asyncio.wait_for = original_wait_for
+
+    assert result is False
+    assert device._last_send_timed_out is True
+    timeouts = [r for r in caplog.records if "Timeout waiting" in r.message]
+    assert timeouts and all(r.levelname == "DEBUG" for r in timeouts)
