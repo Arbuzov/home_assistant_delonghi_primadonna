@@ -257,37 +257,150 @@ async def test_dispensing_does_not_shorten_the_start_window(monkeypatch):
     assert device._fast_status_until == clock.now + FAST_STATUS_AFTER_START
 
 
+def fake_sleep(monkeypatch, clock):
+    """asyncio.sleep that moves the fake clock instead of waiting."""
+    real_sleep = asyncio.sleep
+    sleeps = []
+
+    async def sleep(delay, *args, **kwargs):
+        sleeps.append(delay)
+        clock.now += delay
+        await real_sleep(0)
+
+    monkeypatch.setattr(device_module.asyncio, "sleep", sleep)
+    return sleeps
+
+
 async def test_fast_status_polls_until_the_window_ends(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(device_module, "time",
                         SimpleNamespace(monotonic=clock))
-    monkeypatch.setattr(device_module, "FAST_STATUS_INTERVAL", 0)
+    monkeypatch.setattr(device_module, "FAST_STATUS_INTERVAL", 5)
+    sleeps = fake_sleep(monkeypatch, clock)
     hass = FakeHass()
     device = make_device(hass)
     polls = []
 
     async def get_device_name():
         polls.append(clock.now)
-        # Each status request takes the clock 4 s further.
-        clock.now += 4
+        # Each status request takes 2 s.
+        clock.now += 2
 
     device.get_device_name = get_device_name
-    device._request_fast_status(10)
+    device._request_fast_status(12)
     task = device._fast_status_task
     # A second request while it runs does not start another task.
-    device._request_fast_status(10)
+    device._request_fast_status(12)
     assert device._fast_status_task is task
 
     await asyncio.wait_for(task, 1)
 
-    # Requests at +0, +4 and +8 s; at +12 s the 10 s window is over.
-    assert polls == [1000.0, 1004.0, 1008.0]
-    assert len(hass.background_tasks) == 1
+    # Requests start 5 s apart however long each takes: +5 and +10 s,
+    # then at +15 s the 12 s window is over.
+    assert polls == [1005.0, 1010.0]
+    assert sleeps == [5, 3.0, 3.0]
     # The slow poll counts the fast ones and does not add one right after.
-    assert device._last_status_request == 1008.0
+    assert device._last_status_request == 1010.0
+    tasks_before = len(hass.background_tasks)
     device.schedule_status_update()
-    assert device._status_task is None
-    assert len(hass.background_tasks) == 1
+    assert len(hass.background_tasks) == tasks_before
+
+
+async def test_fast_status_shares_the_request_in_flight(monkeypatch):
+    """A fast request waits for a slow poll already running."""
+    clock = Clock()
+    monkeypatch.setattr(device_module, "time",
+                        SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(device_module, "FAST_STATUS_INTERVAL", 0)
+    fake_sleep(monkeypatch, clock)
+    hass = FakeHass()
+    device = make_device(hass)
+    gate = asyncio.Event()
+    polls = []
+
+    async def get_device_name():
+        polls.append(clock.now)
+        if len(polls) == 1:
+            await gate.wait()
+        clock.now += 4
+
+    device.get_device_name = get_device_name
+    device.schedule_status_update()
+    slow_poll = device._status_task
+    device._request_fast_status(10)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    # The fast loop is waiting on the slow poll, not queued behind it.
+    assert polls == [1000.0]
+    assert device._status_task is slow_poll
+
+    gate.set()
+    await asyncio.wait_for(device._fast_status_task, 1)
+
+    assert polls == [1000.0, 1004.0, 1008.0]
+
+
+def statistics_device(monkeypatch, replies):
+    """A device whose statistics ranges answer from ``replies``.
+
+    ``replies`` maps a range's start to the parameters it sets, or to
+    None for a range that gets no answer.
+    """
+    async def no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(device_module.asyncio, "sleep", no_sleep)
+    device = make_device()
+    device._last_stats_request = device_module.time.monotonic() - 61
+    seen = []
+    device.add_listener(
+        lambda: seen.append(device.statistics.get(-3077)))
+
+    async def get_statistics(start_index, _count):
+        params = replies.get(start_index, {})
+        if params is None:
+            return False
+        device.statistics.update(params)
+        # Each reply notifies the entities, as _handle_data does.
+        device._notify_listeners()
+        return True
+
+    device.get_statistics = get_statistics
+    return device, seen
+
+
+async def test_coffee_total_waits_for_every_range(monkeypatch):
+    """No part-total (3000 alone) is published after a restart."""
+    device, seen = statistics_device(
+        monkeypatch, {3000: {3000: 100}, 3077: {3077: 20}})
+
+    await device.update_statistics()
+
+    # The total stays unknown, so the sensor keeps its restored value,
+    # until both ranges are in.
+    assert seen == [None, None, None, None, None, 120]
+    assert device.statistics[-3077] == 120
+
+
+async def test_coffee_total_without_parameter_3077(monkeypatch):
+    """A machine without 3077 answers that range with later parameters."""
+    device, _seen = statistics_device(
+        monkeypatch, {3000: {3000: 100}, 3077: {23000: 5}})
+
+    await device.update_statistics()
+
+    assert device.statistics[-3077] == 100
+
+
+async def test_coffee_total_kept_when_a_range_fails(monkeypatch):
+    device, seen = statistics_device(
+        monkeypatch, {3000: {3000: 100}, 3077: None})
+
+    await device.update_statistics()
+
+    assert -3077 not in device.statistics
+    assert set(seen) == {None}
 
 
 async def test_fast_status_is_cancelled_on_unload(monkeypatch):

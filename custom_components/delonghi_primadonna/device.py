@@ -488,11 +488,23 @@ class DelongiPrimadonna:
         ):
             return
 
-        self._last_status_request = time.monotonic()
-        self._status_task = self._hass.async_create_background_task(
-            self._run_status_update(),
-            "delonghi status update",
-        )
+        self._start_status_request()
+
+    def _start_status_request(self) -> asyncio.Task:
+        """Start a status request, or return the one already in flight.
+
+        The 30 s poll and the fast window share this one task, so they
+        never queue two requests on the BLE lock at once.
+        """
+        task = self._status_task
+        if task is None or task.done():
+            self._last_status_request = time.monotonic()
+            task = self._hass.async_create_background_task(
+                self._run_status_update(),
+                "delonghi status update",
+            )
+            self._status_task = task
+        return task
 
     def add_listener(
         self, update_callback: Callable[[], None]
@@ -541,15 +553,22 @@ class DelongiPrimadonna:
         )
 
     async def _run_fast_status(self) -> None:
-        """Request the status often until the fast window runs out."""
+        """Request the status often until the fast window runs out.
+
+        Requests start FAST_STATUS_INTERVAL apart, measured from the start
+        of the previous one, so the time a request takes does not stretch
+        the interval. A request that takes longer than the interval is
+        followed straight away by the next, never overlapped.
+        """
+        next_request = time.monotonic() + FAST_STATUS_INTERVAL
         while True:
-            await asyncio.sleep(FAST_STATUS_INTERVAL)
+            await asyncio.sleep(max(0.0, next_request - time.monotonic()))
             if time.monotonic() >= self._fast_status_until:
                 return
-            # Counts as a poll, so the 30 s entity poll does not add one
-            # straight after it.
-            self._last_status_request = time.monotonic()
-            await self._run_status_update()
+            next_request = time.monotonic() + FAST_STATUS_INTERVAL
+            # Counts as a poll (it sets _last_status_request), so the 30 s
+            # entity poll does not add one straight after it.
+            await self._start_status_request()
 
     async def _run_status_update(self) -> None:
         """Run a managed status update."""
@@ -1359,16 +1378,6 @@ class DelongiPrimadonna:
             )
             current_offset += 6
 
-        # Calculate combined values for total coffee
-        if 3000 in self.statistics or 3077 in self.statistics:
-            total = self.statistics.get(3000, 0) + self.statistics.get(3077, 0)
-            self.statistics[-3077] = total
-
-        # Calculate combined values for total coffee with milk
-        if 3001 in self.statistics or 3003 in self.statistics:
-            total = self.statistics.get(3001, 0) + self.statistics.get(3003, 0)
-            self.statistics[-3003] = total
-
         # Convert water quantity to liters (divide by 2000).
         # Use float division to preserve precision.
         if 106 in self.statistics:
@@ -1417,7 +1426,28 @@ class DelongiPrimadonna:
             # Covers: 3077-3080 (3077 is combined with 3000 for total coffee)
             if not await self.get_statistics(3077, 4):
                 return
+            self._update_combined_totals()
+            self._notify_listeners()
             await asyncio.sleep(0.3)
+
+    def _update_combined_totals(self) -> None:
+        """Add up the totals that span more than one statistics range.
+
+        Only called once every range in the batch has answered. Adding
+        them up as each reply arrives would publish a part-total after a
+        restart (3000 alone, before 3077 is known), which a
+        TOTAL_INCREASING sensor records as a meter reset. Machines without
+        parameter 3077 answer that request with a later start address, so
+        their total is 3000 alone. If a range fails, the previous totals
+        stay until the next complete batch.
+        """
+        if 3000 in self.statistics or 3077 in self.statistics:
+            total = self.statistics.get(3000, 0) + self.statistics.get(3077, 0)
+            self.statistics[-3077] = total
+
+        if 3001 in self.statistics or 3003 in self.statistics:
+            total = self.statistics.get(3001, 0) + self.statistics.get(3003, 0)
+            self.statistics[-3003] = total
 
     async def get_statistics(self, start_index: int, count: int) -> bool:
         """Get statistics from the machine"""
