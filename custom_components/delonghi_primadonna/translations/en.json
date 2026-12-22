@@ -235,5 +235,16 @@
         "espresso2": "Espresso 2"
       }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Statistics interval",
+        "description": "Seconds between two reads of the machine counters (drinks, water, maintenance). They only change when the machine is used, so 15 minutes is plenty.",
+        "data": {
+          "statistics_interval": "Statistics interval"
+        }
+      }
+    }
   }
 }

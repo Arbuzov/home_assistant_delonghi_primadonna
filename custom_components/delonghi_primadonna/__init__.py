@@ -9,8 +9,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 
-from .const import BEVERAGE_SERVICE_NAME, DOMAIN
-from .device import BeverageEntityFeature, DelongiPrimadonna
+from .const import BEVERAGE_SERVICE_NAME, CONF_STATISTICS_INTERVAL, DOMAIN
+from .device import (DEFAULT_STATISTICS_INTERVAL, BeverageEntityFeature,
+                     DelongiPrimadonna)
 
 PLATFORMS: list[str] = [
     Platform.IMAGE,
@@ -33,7 +34,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if DOMAIN not in hass.data:
         hass.data[DOMAIN] = {}
     delonghi_device = DelongiPrimadonna(entry.data, hass)
+    delonghi_device.set_statistics_interval(
+        entry.options.get(
+            CONF_STATISTICS_INTERVAL, DEFAULT_STATISTICS_INTERVAL
+        )
+    )
     hass.data[DOMAIN][entry.unique_id] = delonghi_device
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     _LOGGER.debug('Device id %s', entry.unique_id)
     _LOGGER.debug("Device data %s", entry.data)
     if hasattr(entry, "async_create_background_task"):
@@ -89,6 +96,20 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _LOGGER.debug('Unload %s', entry.unique_id)
     return unload_ok
+
+
+async def _async_options_updated(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """Apply changed options without reconnecting."""
+    delonghi_device = hass.data.get(DOMAIN, {}).get(entry.unique_id)
+    if delonghi_device is None:
+        return
+    delonghi_device.set_statistics_interval(
+        entry.options.get(
+            CONF_STATISTICS_INTERVAL, DEFAULT_STATISTICS_INTERVAL
+        )
+    )
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

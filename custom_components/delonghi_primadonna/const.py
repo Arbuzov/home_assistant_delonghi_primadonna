@@ -3,6 +3,9 @@ from homeassistant.const import EntityCategory
 
 DOMAIN = 'delonghi_primadonna'
 
+# Options key: seconds between two statistics batches.
+CONF_STATISTICS_INTERVAL = 'statistics_interval'
+
 DEFAULT_DEVICE_NAME = 'DeLonghi PrimaDonna'
 
 BEVERAGE_NONE = 'none'
