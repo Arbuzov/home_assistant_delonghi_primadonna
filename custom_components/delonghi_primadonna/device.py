@@ -92,6 +92,10 @@ class DeviceNotVisible(BleakError):
 
 START_BYTE = 0xD0
 
+# Seconds without a notification after which a partly received frame is
+# given up. The chunks of one frame arrive within a fraction of a second.
+CHUNK_GAP_TIMEOUT = 2.0
+
 
 @dataclass
 class MonitorData:
@@ -381,6 +385,10 @@ class DelongiPrimadonna:
         self.last_time_sync = 0.0
         self._lock = asyncio.Lock()
         self._rx_buffer = bytearray()
+        # Every chunk of the current frame, repeats included.
+        self._rx_raw = bytearray()
+        self._last_chunk: bytes | None = None
+        self._last_chunk_time = float('-inf')
         self._response_event = None
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
@@ -630,7 +638,7 @@ class DelongiPrimadonna:
             self._client = client
 
             try:
-                self._rx_buffer.clear()
+                self._reset_reassembly()
                 await asyncio.wait_for(
                     client.start_notify(
                         uuid.UUID(CONTROLL_CHARACTERISTIC),
@@ -770,32 +778,70 @@ class DelongiPrimadonna:
         actual_crc = crc_hqx(packet[:-2], 0x1D0F)
         return actual_crc == expected_crc
 
-    async def _process_raw_data(self, sender, value):
-        """Assemble incoming BLE packets and pass complete messages."""
-        self._rx_buffer.extend(value)
+    def _reset_reassembly(self) -> None:
+        """Forget any partly received frame."""
+        self._rx_buffer.clear()
+        self._rx_raw.clear()
+        self._last_chunk = None
 
-        while True:
-            if len(self._rx_buffer) < 2:
-                return
-            try:
-                start_index = self._rx_buffer.index(START_BYTE)
-            except ValueError:
+    def _assemble_frames(self, value) -> list[bytes]:
+        """Add one notification and return the frames it completes.
+
+        Frames longer than 20 bytes arrive in several notifications, and
+        the stack can deliver each of them more than once. Joining the
+        repeats yields a frame with a wrong CRC, which used to look like a
+        machine that did not answer. A notification equal to the previous
+        one within a frame is therefore skipped. ``_rx_raw`` keeps every
+        notification, so a frame that really holds two equal chunks in a
+        row is still recognised by its CRC.
+        """
+        chunk = bytes(value)
+        now = time.monotonic()
+        if now - self._last_chunk_time > CHUNK_GAP_TIMEOUT:
+            # The rest of an old frame is not coming any more.
+            self._reset_reassembly()
+        self._last_chunk_time = now
+
+        repeat = chunk == self._last_chunk
+        single = not self._rx_buffer
+        if repeat and single:
+            # Repeat of the chunk that completed the last frame.
+            return []
+
+        self._rx_raw.extend(chunk)
+        self._last_chunk = chunk
+        if (
+            len(self._rx_raw) > 1
+            and self._rx_raw[0] == START_BYTE
+            and len(self._rx_raw) == self._rx_raw[1] + 1
+            and self._has_valid_crc(self._rx_raw)
+        ):
+            packet = bytes(self._rx_raw)
+            self._reset_reassembly()
+            # Still drop repeats of the last chunk, but a frame in one
+            # notification may rightly follow again unchanged.
+            self._last_chunk = None if single else chunk
+            return [packet]
+        if repeat:
+            return []
+
+        self._rx_buffer.extend(chunk)
+
+        packets = []
+        while len(self._rx_buffer) >= 2:
+            start_index = self._rx_buffer.find(START_BYTE)
+            if start_index < 0:
                 self._rx_buffer.clear()
-                return
-
+                break
             if start_index > 0:
                 del self._rx_buffer[:start_index]
-
-            if len(self._rx_buffer) < 2:
-                return
+                continue
 
             msg_len = self._rx_buffer[1] + 1
-
             if len(self._rx_buffer) < msg_len:
-                return
+                break
 
             packet = bytes(self._rx_buffer[:msg_len])
-
             if not self._has_valid_crc(packet):
                 _LOGGER.debug(
                     "Discarding invalid BLE frame candidate: %s",
@@ -805,6 +851,19 @@ class DelongiPrimadonna:
                 continue
 
             del self._rx_buffer[:msg_len]
+            packets.append(packet)
+
+        if packets or not self._rx_buffer:
+            self._rx_raw = bytearray(self._rx_buffer)
+        if packets and single:
+            # A frame in one notification is complete in itself, and the
+            # same status may rightly follow again.
+            self._last_chunk = None
+        return packets
+
+    async def _process_raw_data(self, sender, value):
+        """Assemble incoming BLE packets and pass complete messages."""
+        for packet in self._assemble_frames(value):
             await self._handle_data(sender, packet)
 
     async def _handle_data(self, sender, value):
@@ -894,7 +953,10 @@ class DelongiPrimadonna:
     ) -> None:
         """Apply parsed monitor data to device state."""
         # Power state
+        was_on = self.switches.is_on
         self.switches.is_on = monitor_data.status > 0
+        if self.switches.is_on and not was_on:
+            self._reset_statistics_backoff()
 
         # Dispensing: steam (5), milk preparation (10) and hot water (11)
         # are their own states; 7 covers both idle and dispensing, and the
@@ -1374,6 +1436,18 @@ class DelongiPrimadonna:
                     return
                 await asyncio.sleep(0.3)
 
+    def _reset_statistics_backoff(self) -> None:
+        """Forget all pauses and make the next statistics batch due.
+
+        Called when the machine wakes up. In standby it often leaves
+        statistics requests unanswered, so the pauses collected there say
+        nothing about the running machine and would keep the counters
+        stale for hours after it was switched on.
+        """
+        self._range_failures.clear()
+        self._range_paused_until.clear()
+        self._last_stats_request = float('-inf')
+
     def _statistics_range_answered(self, start_index: int) -> None:
         """Reset the failure count of a range that answered."""
         if self._range_failures.pop(start_index, 0) >= (
@@ -1389,8 +1463,8 @@ class DelongiPrimadonna:
 
         The pause starts at STATISTICS_RANGE_BACKOFF and doubles with each
         further failure, up to STATISTICS_RANGE_MAX_BACKOFF. It is not
-        permanent: a range the machine skips in one state (for example with
-        a descaling alarm active) may answer again later.
+        permanent, and waking the machine clears it. Missing replies are
+        common in standby, so there they are logged at debug level only.
         """
         failures = self._range_failures.get(start_index, 0) + 1
         self._range_failures[start_index] = failures
@@ -1411,6 +1485,7 @@ class DelongiPrimadonna:
         _LOGGER.log(
             logging.WARNING
             if failures == STATISTICS_RANGE_MAX_FAILURES
+            and self.switches.is_on
             else logging.DEBUG,
             "%s (%s) did not answer statistics from parameter %d %d times "
             "in a row; not asking for them again for %d minutes",
