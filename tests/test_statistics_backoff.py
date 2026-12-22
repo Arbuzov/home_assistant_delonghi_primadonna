@@ -264,3 +264,71 @@ async def test_statistics_timeout_is_logged_at_debug(caplog):
     assert device._last_send_timed_out is True
     timeouts = [r for r in caplog.records if "Timeout waiting" in r.message]
     assert timeouts and all(r.levelname == "DEBUG" for r in timeouts)
+
+
+def monitor_frame(status):
+    """Build a 0x75 frame with the given machine status (0 = standby)."""
+    frame = bytearray(19)
+    frame[0], frame[1], frame[2] = 0xD0, 0x12, 0x75
+    frame[9] = status
+    return bytes(frame)
+
+
+def receive_status(device, status):
+    """Feed a machine status through the real frame parser."""
+    frame = monitor_frame(status)
+    device._handle_monitor_data(
+        device_module.parse_monitor_data(frame), 0x75, frame
+    )
+
+
+async def test_waking_up_clears_pauses_collected_in_standby():
+    hass = FakeHass()
+    device = make_device(hass)
+    calls = []
+    receive_status(device, 0)
+    fake_statistics(device, calls, silent=set(ALL_STARTS))
+    await run_batch(device)
+    await run_batch(device)
+    assert set(device._range_paused_until) == set(ALL_STARTS)
+
+    calls.clear()
+    fake_statistics(device, calls)
+    receive_status(device, 7)
+
+    # Due at once, although the last batch has only just run.
+    original_sleep = device_module.asyncio.sleep
+    device_module.asyncio.sleep = no_sleep
+    try:
+        device.schedule_statistics_update()
+        await asyncio.gather(*hass.background_tasks)
+    finally:
+        device_module.asyncio.sleep = original_sleep
+    assert calls == ALL_STARTS
+
+
+async def test_status_frames_without_wake_up_keep_the_pause():
+    device = make_device()
+    receive_status(device, 7)
+    for _ in range(2):
+        device._statistics_range_timed_out(100)
+    last_request = device._last_stats_request = time.monotonic()
+
+    receive_status(device, 7)  # still on
+    receive_status(device, 0)  # going to standby
+    receive_status(device, 0)  # still in standby
+
+    assert 100 in device._range_paused_until
+    assert device._last_stats_request == last_request
+
+
+async def test_pause_warns_only_while_the_machine_is_on(caplog):
+    for status, level in ((0, "DEBUG"), (7, "WARNING")):
+        device = make_device()
+        receive_status(device, status)
+        caplog.clear()
+        with caplog.at_level("DEBUG", logger=device_module.__name__):
+            for _ in range(2):
+                device._statistics_range_timed_out(100)
+        paused = [r for r in caplog.records if "not asking" in r.message]
+        assert [r.levelname for r in paused] == [level]
