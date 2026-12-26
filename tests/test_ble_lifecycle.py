@@ -3,6 +3,7 @@ import logging
 import os
 import sys
 import time
+from binascii import crc_hqx
 
 from bleak.exc import BleakError
 
@@ -921,6 +922,172 @@ async def test_profiles_isolated_between_devices():
     assert make_device(FakeHass()).profiles == list(defaults.values())
 
 
+def make_monitor_frame(status):
+    """Build a CRC-valid 0x75 status frame with the given machine state."""
+    frame = bytearray(
+        [0xD0, 0x12, 0x75, 0x0F, 0x01, 0x05, 0x00, 0x00, 0x00, status]
+        + [0x00] * 9
+    )
+    crc = crc_hqx(bytes(frame[:-2]), 0x1D0F)
+    frame[-2] = crc >> 8
+    frame[-1] = crc & 0xFF
+    return bytes(frame)
+
+
+def make_profile_frame(*names):
+    """Build a CRC-valid 0xA4 reply: 20-byte names, one byte between."""
+    body = b"".join(
+        name.encode("utf-16-be").ljust(20, b"\x00") + b"\x00"
+        for name in names
+    )
+    frame = bytes([0xD0, len(body) + 5, 0xA4, 0xF0]) + body
+    return frame + crc_hqx(frame, 0x1D0F).to_bytes(2, "big")
+
+
+class FakeNameClient:
+    is_connected = True
+
+    async def read_gatt_char(self, _characteristic):
+        return b"TEST"
+
+    async def write_gatt_char(self, _characteristic, _message):
+        pass
+
+
+async def test_profile_names_asked_again_after_wake_up():
+    """Names asked for in standby are asked for again on wake-up.
+
+    The machine answers 0xA4 only while awake (DEBUG_NOTES, "Profile
+    list"). The request went out once per connection, so after a start
+    in standby the select kept the placeholder names until a reload.
+    """
+    device = make_device(FakeHass())
+    device._client = FakeNameClient()
+    sent = []
+
+    async def fake_connect():
+        pass
+
+    async def fake_send_command(message, retries=3):
+        sent.append(message)
+        return True
+
+    device._connect = fake_connect
+    device.send_command = fake_send_command
+
+    def profile_requests():
+        return sum(1 for message in sent if message[2] == 0xA4)
+
+    await device._handle_data(None, make_monitor_frame(0x00))
+    await device.get_device_name()
+    assert profile_requests() == 1
+
+    # Still in standby: no point asking again on every poll.
+    await device.get_device_name()
+    assert profile_requests() == 1
+
+    await device._handle_data(None, make_monitor_frame(0x07))
+    await device.get_device_name()
+    assert profile_requests() == 2, "names not asked again after wake-up"
+
+    # Names received: the next poll does not repeat it.
+    await device._handle_data(None, make_profile_frame("ANNA", "BEN"))
+    assert device.profiles[:2] == ["ANNA", "BEN"]
+    await device.get_device_name()
+    assert profile_requests() == 2
+
+
+class FakeProfileClient(FakeNameClient):
+    """Counts 0xA4 requests and plays back frames for each of them."""
+
+    def __init__(self, device, *replies):
+        self.device = device
+        self.replies = list(replies)
+        self.profile_requests = 0
+
+    async def write_gatt_char(self, _characteristic, message):
+        if message[2] != 0xA4:
+            return
+        self.profile_requests += 1
+        for frame in self.replies.pop(0) if self.replies else ():
+            await self.device._process_raw_data(None, frame)
+
+
+def make_profile_device(*replies):
+    """Device whose n-th 0xA4 request is answered with replies[n]."""
+    device = make_device(FakeHass())
+    device._client = FakeProfileClient(device, *replies)
+
+    async def fake_connect():
+        pass
+
+    async def no_event(_value):
+        pass
+
+    device._connect = fake_connect
+    device._event_trigger = no_event
+    return device
+
+
+async def test_wake_up_during_profile_request_is_kept():
+    """A wake-up 0x75 can arrive while the standby request is waiting.
+
+    It ends the command wait without any names. That used to be recorded
+    as loaded, so the default names stayed and 0xA4 was never sent again.
+    """
+    device = make_profile_device(
+        [make_monitor_frame(0x07)],
+        [make_profile_frame("ANNA", "BEN")],
+    )
+    await device._process_raw_data(None, make_monitor_frame(0x00))
+
+    await device.get_device_name()
+    assert device._client.profile_requests == 1
+    assert device.profiles[0] != "ANNA"
+
+    for _ in range(3):
+        await device.get_device_name()
+    assert device._client.profile_requests == 2
+    assert device.profiles[:2] == ["ANNA", "BEN"]
+
+
+async def test_timed_out_profile_request_is_retried_a_few_times():
+    """Awake, a lost reply is retried, but not on every poll forever."""
+    original_wait_for = asyncio.wait_for
+
+    async def instant_timeout(awaitable, timeout):
+        return await original_wait_for(awaitable, timeout=0.01)
+
+    device_module.asyncio.wait_for = instant_timeout
+    try:
+        device = make_profile_device([], [make_profile_frame("ANNA", "BEN")])
+        await device._process_raw_data(None, make_monitor_frame(0x07))
+        for _ in range(5):
+            await device.get_device_name()
+        assert device._client.profile_requests == 2
+        assert device.profiles[:2] == ["ANNA", "BEN"]
+
+        device = make_profile_device()
+        await device._process_raw_data(None, make_monitor_frame(0x07))
+        for _ in range(10):
+            await device.get_device_name()
+        assert (
+            device._client.profile_requests
+            == device_module.MAX_PROFILE_REQUESTS
+        )
+
+        # The next wake-up is a fresh chance.
+        await device._process_raw_data(None, make_monitor_frame(0x00))
+        await device._process_raw_data(None, make_monitor_frame(0x07))
+        await device.get_device_name()
+        assert (
+            device._client.profile_requests
+            == device_module.MAX_PROFILE_REQUESTS + 1
+        )
+    finally:
+        device_module.asyncio.wait_for = original_wait_for
+
+
 async def run_tests():
     await test_missing_device_raises_device_not_visible()
     await test_switched_off_machine_logs_no_warning()
@@ -928,6 +1095,9 @@ async def run_tests():
     await test_failed_user_command_explains_itself_when_not_visible()
     await test_failed_user_command_reports_the_refusal()
     await test_profiles_isolated_between_devices()
+    await test_profile_names_asked_again_after_wake_up()
+    await test_wake_up_during_profile_request_is_kept()
+    await test_timed_out_profile_request_is_retried_a_few_times()
 
     await test_connect_success()
     await test_connect_clears_receive_buffer_before_notifications()

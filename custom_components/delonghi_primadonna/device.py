@@ -204,6 +204,10 @@ class BeverageCommand:
         self.off = off
 
 
+# Profile-name requests per wake-up before giving up on a reply
+MAX_PROFILE_REQUESTS = 3
+
+
 class BeverageNotify:
     """Coffee machine beverage notifications"""
 
@@ -394,7 +398,9 @@ class DelongiPrimadonna:
         }
         self.active_profile_id: int | None = None
         self.profiles = list(self._profiles.values())
+        # True once names were received, not merely asked for
         self._profiles_loaded = False
+        self._profile_requests = 0
 
         # Build dynamic beverage list from machine recipes
         # name -> {id, coffee_qty, milk_qty}
@@ -789,6 +795,7 @@ class DelongiPrimadonna:
                 _LOGGER.warning("Failed to parse profile response: %s", err)
             if parsed:
                 self._profiles.update(parsed)
+                self._profiles_loaded = True
             _LOGGER.debug(
                 "Available profiles: %s",
                 self._profiles
@@ -847,7 +854,13 @@ class DelongiPrimadonna:
     ) -> None:
         """Apply parsed monitor data to device state."""
         # Power state
+        was_on = self.switches.is_on
         self.switches.is_on = monitor_data.status > 0
+        # The profile-name request (0xA4) is answered only while the
+        # machine is awake, so names asked for in standby never arrived.
+        # Start counting afresh once it wakes up.
+        if self.switches.is_on and not was_on:
+            self._profile_requests = 0
 
         # Dispensing: steam (5), milk preparation (10) and hot water (11)
         # are their own states; 7 covers both idle and dispensing, and the
@@ -1047,14 +1060,24 @@ class DelongiPrimadonna:
                 self.connected = False
                 raise
 
-        if self.connected and not self._profiles_loaded:
+        # Standby does not answer, so one request is enough there. Awake, a
+        # lost reply is worth a few more, but not one on every poll: each
+        # holds the lock for the full timeout.
+        max_requests = MAX_PROFILE_REQUESTS if self.switches.is_on else 1
+        if (
+            self.connected
+            and not self._profiles_loaded
+            and self._profile_requests < max_requests
+        ):
+            # Counted before sending, so that a wake-up during the wait
+            # still leaves the full number of requests.
+            self._profile_requests += 1
             command = BYTES_LOAD_PROFILES.copy()
             command[5] = self._n_profiles
             await self.send_command(command)
             # Default to first profile until the user switches
             if self.active_profile_id is None:
                 self.active_profile_id = 1
-            self._profiles_loaded = True
 
     async def set_time(self, dt: datetime) -> None:
         """Set device clock from provided datetime."""
