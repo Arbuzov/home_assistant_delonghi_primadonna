@@ -11,9 +11,11 @@ import logging
 import time
 import uuid
 from binascii import crc_hqx, hexlify
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntFlag
+from itertools import islice
 
 from bleak.exc import BleakDBusError, BleakError
 from bleak_retry_connector import (BleakClientWithServiceCache,
@@ -72,6 +74,25 @@ class DeviceNotVisible(BleakError):
 
 
 START_BYTE = 0xD0
+
+# Seconds without a notification after which a partly received frame is
+# given up. The chunks of one frame arrive within a fraction of a second.
+CHUNK_GAP_TIMEOUT = 2.0
+# Most ways to place equal chunks that are tried for one frame. A frame has
+# at most 13 chunks of 20 bytes, which gives fewer than this.
+MAX_CHUNK_PLACEMENTS = 1000
+
+
+def _distribute(total: int, limits: list[int]) -> Iterator[tuple[int, ...]]:
+    """Yield every way to split a total into parts within the limits."""
+    if not limits:
+        if not total:
+            yield ()
+        return
+    rest = sum(limits[1:])
+    for part in range(max(0, total - rest), min(total, limits[0]) + 1):
+        for parts in _distribute(total - part, limits[1:]):
+            yield (part, *parts)
 
 
 @dataclass
@@ -365,7 +386,12 @@ class DelongiPrimadonna:
         self.dispensing_percentage = 0
         self.last_time_sync = 0.0
         self._lock = asyncio.Lock()
+        # Partly received frame; a chunk repeated in a row is kept once here
+        # and counted in _rx_runs as [size, times received].
         self._rx_buffer = bytearray()
+        self._rx_runs: list[list[int]] = []
+        self._last_chunk: bytes | None = None
+        self._last_chunk_time = float('-inf')
         self._response_event = None
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
@@ -649,7 +675,7 @@ class DelongiPrimadonna:
             self._client = client
 
             try:
-                self._rx_buffer.clear()
+                self._reset_reassembly()
                 await asyncio.wait_for(
                     client.start_notify(
                         uuid.UUID(CONTROLL_CHARACTERISTIC),
@@ -824,41 +850,148 @@ class DelongiPrimadonna:
         actual_crc = crc_hqx(packet[:-2], 0x1D0F)
         return actual_crc == expected_crc
 
-    async def _process_raw_data(self, sender, value):
-        """Assemble incoming BLE packets and pass complete messages."""
-        self._rx_buffer.extend(value)
+    def _reset_reassembly(self) -> None:
+        """Forget any partly received frame."""
+        self._rx_buffer.clear()
+        self._rx_runs.clear()
+        self._last_chunk = None
 
+    def _drop_received(self, size: int) -> None:
+        """Remove bytes from the start of the receive buffer."""
+        del self._rx_buffer[:size]
+        while size and self._rx_runs:
+            chunk_size = self._rx_runs[0][0]
+            if chunk_size > size:
+                # Only the rest of this chunk is left, so a repeat of the
+                # whole chunk must not be counted for it.
+                self._rx_runs[0] = [chunk_size - size, 1]
+                if len(self._rx_runs) == 1:
+                    self._last_chunk = None
+                return
+            del self._rx_runs[0]
+            size -= chunk_size
+
+    def _complete_frame(self, first_run: int) -> bytes | None:
+        """Return the frame that starts with this chunk and ends just now.
+
+        A chunk received several times is either repeated by the stack or
+        part of the frame more than once. The frame length says how many
+        chunks are missing, and the CRC which of the equal ones they are.
+        """
+        start = sum(size for size, _ in self._rx_runs[:first_run])
+        received = bytes(self._rx_buffer[start:])
+        if len(received) < 2 or received[0] != START_BYTE:
+            return None
+        missing = received[1] + 1 - len(received)
+        if missing < 0:
+            return None
+        if not missing:
+            return received if self._has_valid_crc(received) else None
+
+        # All chunks of a frame have the same size, only the last may be
+        # shorter. The first holds the header and occurs only once.
+        size = self._rx_runs[first_run][0]
+        runs = self._rx_runs[first_run + 1:]
+        if (
+            missing % size
+            or any(run[0] != size for run in runs[:-1])
+            or (runs and runs[-1][0] > size)
+        ):
+            return None
+        spare = [
+            count - 1 if run_size == size else 0 for run_size, count in runs
+        ]
+        for extra in islice(
+            _distribute(missing // size, spare), MAX_CHUNK_PLACEMENTS
+        ):
+            packet = received[:size] + b"".join(
+                received[index * size:(index + 1) * size] * (count + 1)
+                for index, count in enumerate(extra, 1)
+            )
+            if self._has_valid_crc(packet):
+                return packet
+        return None
+
+    def _next_frame(self) -> bytes | None:
+        """Take the next complete frame from the receive buffer."""
         while True:
+            start_index = self._rx_buffer.find(START_BYTE)
+            if start_index < 0:
+                start_index = len(self._rx_buffer)
+            self._drop_received(start_index)
             if len(self._rx_buffer) < 2:
-                return
-            try:
-                start_index = self._rx_buffer.index(START_BYTE)
-            except ValueError:
-                self._rx_buffer.clear()
-                return
-
-            if start_index > 0:
-                del self._rx_buffer[:start_index]
-
-            if len(self._rx_buffer) < 2:
-                return
+                return None
 
             msg_len = self._rx_buffer[1] + 1
-
             if len(self._rx_buffer) < msg_len:
-                return
+                # A later chunk may start a complete newer frame, if the
+                # rest of the first one was lost.
+                for first_run in range(len(self._rx_runs)):
+                    packet = self._complete_frame(first_run)
+                    if packet is not None:
+                        self._drop_received(len(self._rx_buffer))
+                        return packet
+                return None
 
             packet = bytes(self._rx_buffer[:msg_len])
+            if self._has_valid_crc(packet):
+                self._drop_received(msg_len)
+                return packet
 
-            if not self._has_valid_crc(packet):
-                _LOGGER.debug(
-                    "Discarding invalid BLE frame candidate: %s",
-                    hexlify(packet, " "),
-                )
-                del self._rx_buffer[0]
-                continue
+            _LOGGER.debug(
+                "Discarding invalid BLE frame candidate: %s",
+                hexlify(packet, " "),
+            )
+            self._drop_received(1)
 
-            del self._rx_buffer[:msg_len]
+    def _assemble_frames(self, value) -> list[bytes]:
+        """Add one notification and return the frames it completes.
+
+        Frames longer than 20 bytes arrive in several notifications, and
+        the stack can deliver each of them more than once. Joining the
+        repeats yields a frame with a wrong CRC, which used to look like a
+        machine that did not answer.
+        """
+        chunk = bytes(value)
+        if not chunk:
+            return []
+
+        now = time.monotonic()
+        if now - self._last_chunk_time > CHUNK_GAP_TIMEOUT:
+            # The rest of an old frame is not coming any more.
+            self._reset_reassembly()
+        self._last_chunk_time = now
+
+        if (
+            len(chunk) > 1
+            and chunk[0] == START_BYTE
+            and len(chunk) == chunk[1] + 1
+            and self._has_valid_crc(chunk)
+        ):
+            # Complete in itself, whatever is left of an earlier frame. It
+            # is never taken for a repeat: the same status may rightly
+            # follow again unchanged.
+            self._reset_reassembly()
+            return [chunk]
+
+        if chunk == self._last_chunk:
+            if not self._rx_runs:
+                # Repeat of the chunk that completed the last frame.
+                return []
+            self._rx_runs[-1][1] += 1
+        else:
+            self._last_chunk = chunk
+            self._rx_buffer.extend(chunk)
+            self._rx_runs.append([len(chunk), 1])
+
+        packets = []
+        while (packet := self._next_frame()) is not None:
+            packets.append(packet)
+        return packets
+
+    async def _process_raw_data(self, sender, value):
+        """Assemble incoming BLE packets and pass complete messages."""
+        for packet in self._assemble_frames(value):
             await self._handle_data(sender, packet)
 
     async def _handle_data(self, sender, value):
