@@ -55,7 +55,7 @@ async def async_setup_entry(
 
 
 class SettingsBackedSwitch:
-    """Shared refresh for the switches carried by the settings parameter.
+    """Shared refresh and command scheduling for settings-backed switches.
 
     All of them are answered by one read of parameter 0x3f, so the request is
     issued once here and scheduled in the background by the device.
@@ -65,6 +65,15 @@ class SettingsBackedSwitch:
         """Schedule a refresh of the settings parameter."""
         if self.device.connected:
             self.device.schedule_switches_update()
+
+    def _schedule_switch_action(self, coro) -> None:
+        """Run a settings write in the background and refresh entity state."""
+        async def _run() -> None:
+            await coro
+            if self.hass is not None and self.entity_id is not None:
+                self.async_write_ha_state()
+
+        self.hass.async_create_task(_run())
 
 
 class DelongiPrimadonnaCupLightSwitch(
@@ -92,13 +101,11 @@ class DelongiPrimadonnaCupLightSwitch(
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the device on."""
-        self.device.switches.cup_light = True
-        self.hass.async_create_task(self.device.cup_light_on())
+        self._schedule_switch_action(self.device.cup_light_on())
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the device off."""
-        self.device.switches.cup_light = False
-        self.hass.async_create_task(self.device.cup_light_off())
+        self._schedule_switch_action(self.device.cup_light_off())
 
 
 class DelongiPrimadonnaNotificationSwitch(
@@ -159,14 +166,12 @@ class DelongiPrimadonnaPowerSaveSwitch(
         return EntityCategory.CONFIG
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the energy save on"""
-        self.device.switches.energy_save = True
-        self.hass.async_create_task(self.device.energy_save_on())
+        """Turn the energy save on."""
+        self._schedule_switch_action(self.device.energy_save_on())
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn the energy save off"""
-        self.device.switches.energy_save = False
-        self.hass.async_create_task(self.device.energy_save_off())
+        """Turn the energy save off."""
+        self._schedule_switch_action(self.device.energy_save_off())
 
 
 class DelongiPrimadonnaSoundsSwitch(
@@ -193,13 +198,11 @@ class DelongiPrimadonnaSoundsSwitch(
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the sounds on."""
-        self.device.switches.sounds = True
-        self.hass.async_create_task(self.device.sound_alarm_on())
+        self._schedule_switch_action(self.device.sound_alarm_on())
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the sounds off."""
-        self.device.switches.sounds = False
-        self.hass.async_create_task(self.device.sound_alarm_off())
+        self._schedule_switch_action(self.device.sound_alarm_off())
 
 
 class DelongiPrimadonnaTimeSyncSwitch(

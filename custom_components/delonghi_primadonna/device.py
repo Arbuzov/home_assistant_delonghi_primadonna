@@ -23,7 +23,7 @@ from homeassistant.const import CONF_MAC, CONF_MODEL, CONF_NAME
 from homeassistant.core import HomeAssistant
 
 from .const import (AMERICANO_OFF, AMERICANO_ON, AVAILABLE_PROFILES,
-                    BASE_COMMAND, BEVERAGE_NONE, BYTES_AUTOPOWEROFF_COMMAND,
+                    BEVERAGE_NONE, BYTES_AUTOPOWEROFF_COMMAND,
                     BYTES_LOAD_PROFILES, BYTES_LOAD_SWITCHES, BYTES_POWER,
                     BYTES_POWER_OFF, BYTES_STATISTICS_COMMAND,
                     BYTES_SWITCH_COMMAND, BYTES_TIME_COMMAND,
@@ -367,6 +367,7 @@ class DelongiPrimadonna:
         self._rx_buffer = bytearray()
         self._response_event = None
         self._expected_statistics_start: int | None = None
+        self._expected_parameter: int | None = None
         self._last_response: bytes | None = None
         self.statistics: dict[int, int | float] = {}
         self._last_stats_request = 0.0
@@ -685,28 +686,12 @@ class DelongiPrimadonna:
         finally:
             self._connecting = False
 
-    def _make_switch_command(self):
-        """Make hex command.
-
-        Uses the last settings byte read from the device as base so
-        that bits not managed by this integration (e.g. the cup warmer
-        on some models) are preserved instead of being overwritten.
-        """
-        base = (
-            self._switches_raw
-            if self._switches_raw is not None
-            else int(BASE_COMMAND, 2)
-        )
-        for bit, enabled in (
-            (SWITCH_BIT_ENERGY_SAVE, self.switches.energy_save),
-            (SWITCH_BIT_CUP_LIGHT, self.switches.cup_light),
-            (SWITCH_BIT_SOUNDS, self.switches.sounds),
-        ):
-            base = base | bit if enabled else base & ~bit
-        self._switches_raw = base
-        hex_command = BYTES_SWITCH_COMMAND.copy()
-        hex_command[9] = base
-        return hex_command
+    def _apply_switches_raw(self, raw: int) -> None:
+        """Store a confirmed settings byte and mirror it to switch flags."""
+        self._switches_raw = raw
+        self.switches.cup_light = bool(raw & SWITCH_BIT_CUP_LIGHT)
+        self.switches.sounds = bool(raw & SWITCH_BIT_SOUNDS)
+        self.switches.energy_save = bool(raw & SWITCH_BIT_ENERGY_SAVE)
 
     def _handle_parameter_data(self, value: bytes) -> None:
         """Handle a parameter read response (0x95).
@@ -721,11 +706,40 @@ class DelongiPrimadonna:
         if param != PARAM_SWITCHES:
             return
         raw = value[9]
-        self._switches_raw = raw
-        self.switches.cup_light = bool(raw & SWITCH_BIT_CUP_LIGHT)
-        self.switches.sounds = bool(raw & SWITCH_BIT_SOUNDS)
-        self.switches.energy_save = bool(raw & SWITCH_BIT_ENERGY_SAVE)
+        self._apply_switches_raw(raw)
         _LOGGER.debug('Settings parameter 0x3f = 0x%02x', raw)
+
+    async def _set_switch_bit(self, bit: int, enabled: bool) -> bool:
+        """Apply one bit change to a confirmed settings byte and write it.
+
+        Acquires the BLE lock first so any pending 0x95 read finishes
+        before the outgoing 0x90 frame is built. When no confirmed
+        settings byte is cached yet, reads parameter 0x3f first and
+        skips the write if that value cannot be obtained.
+        """
+        async with self._lock:
+            if self._switches_raw is None:
+                self._last_switches_request = time.monotonic()
+                await self._send_command_locked(BYTES_LOAD_SWITCHES.copy())
+                if self._switches_raw is None:
+                    _LOGGER.warning(
+                        'Skipping settings write: could not read current '
+                        'settings parameter 0x%02x',
+                        PARAM_SWITCHES,
+                    )
+                    return False
+
+            target = (
+                self._switches_raw | bit
+                if enabled
+                else self._switches_raw & ~bit
+            )
+            hex_command = BYTES_SWITCH_COMMAND.copy()
+            hex_command[9] = target
+            written = await self._send_command_locked(hex_command)
+            if written:
+                self._apply_switches_raw(target)
+            return written
 
     async def update_switches(self) -> None:
         """Request the settings parameter with throttling.
@@ -836,6 +850,7 @@ class DelongiPrimadonna:
         """Handle notifications from the device."""
         answer_id = value[2] if len(value) > 2 else None
         expected_statistics_start = self._expected_statistics_start
+        expected_parameter = self._expected_parameter
         response_start = (
             ((value[4] << 8) | value[5])
             if answer_id == 0xA2 and len(value) >= 12
@@ -845,6 +860,12 @@ class DelongiPrimadonna:
             expected_statistics_start is not None
             and response_start is not None
             and response_start >= expected_statistics_start
+        )
+        parameter_response_matches = (
+            expected_parameter is not None
+            and answer_id == 0x95
+            and len(value) >= 12
+            and ((value[4] << 8) | value[5]) == expected_parameter
         )
 
         if answer_id in [0x75, 0x70]:
@@ -895,11 +916,12 @@ class DelongiPrimadonna:
             self._response_event is not None
             and not self._response_event.is_set()
         ):
-            response_matches = (
-                statistics_response_matches
-                if expected_statistics_start is not None
-                else answer_id != 0xA2
-            )
+            if expected_statistics_start is not None:
+                response_matches = statistics_response_matches
+            elif expected_parameter is not None:
+                response_matches = parameter_response_matches
+            else:
+                response_matches = answer_id != 0xA2
             if response_matches:
                 self._response_event.set()
 
@@ -1018,33 +1040,27 @@ class DelongiPrimadonna:
 
     async def cup_light_on(self) -> None:
         """Turn the cup light on."""
-        self.switches.cup_light = True
-        await self.send_command(self._make_switch_command())
+        await self._set_switch_bit(SWITCH_BIT_CUP_LIGHT, True)
 
     async def cup_light_off(self) -> None:
         """Turn the cup light off."""
-        self.switches.cup_light = False
-        await self.send_command(self._make_switch_command())
+        await self._set_switch_bit(SWITCH_BIT_CUP_LIGHT, False)
 
-    async def energy_save_on(self):
-        """Enable energy save mode"""
-        self.switches.energy_save = True
-        await self.send_command(self._make_switch_command())
+    async def energy_save_on(self) -> None:
+        """Enable energy save mode."""
+        await self._set_switch_bit(SWITCH_BIT_ENERGY_SAVE, True)
 
-    async def energy_save_off(self):
-        """Enable energy save mode"""
-        self.switches.energy_save = False
-        await self.send_command(self._make_switch_command())
+    async def energy_save_off(self) -> None:
+        """Disable energy save mode."""
+        await self._set_switch_bit(SWITCH_BIT_ENERGY_SAVE, False)
 
-    async def sound_alarm_on(self):
-        """Enable sound alarm"""
-        self.switches.sounds = True
-        await self.send_command(self._make_switch_command())
+    async def sound_alarm_on(self) -> None:
+        """Enable sound alarm."""
+        await self._set_switch_bit(SWITCH_BIT_SOUNDS, True)
 
-    async def sound_alarm_off(self):
-        """Disable sound alarm"""
-        self.switches.sounds = False
-        await self.send_command(self._make_switch_command())
+    async def sound_alarm_off(self) -> None:
+        """Disable sound alarm."""
+        await self._set_switch_bit(SWITCH_BIT_SOUNDS, False)
 
     async def beverage_start(self, beverage: str) -> None:
         """Start beverage by name (recipe or legacy enum)."""
@@ -1206,139 +1222,154 @@ class DelongiPrimadonna:
     async def send_command(self, message, retries=3) -> bool:
         """Send a command and report whether a reply arrived.
 
-        Correlation is only exact for statistics (0xA2), which are matched
-        on the requested start address. Every other command still uses the
-        original "first frame after the write wins" rule, so an unrelated
-        monitor frame can satisfy the wait. The return value is therefore
-        only meaningful for 0xA2; ``get_statistics`` is its sole consumer.
-        Do not treat True as an acknowledgement for other commands without
-        adding per-answer-id correlation first (see PR #255).
+        Correlation is exact for statistics (0xA2, matched on the
+        requested start address) and parameter reads (0x95, matched on
+        the requested parameter ID). Every other command still uses the
+        original "first frame after the write wins" rule, so an
+        unrelated monitor frame can satisfy the wait. Do not treat True
+        as an acknowledgement for other commands without adding
+        per-answer-id correlation first (see PR #255).
         """
         async with self._lock:
-            message_to_send = copy.deepcopy(message)
-            last_error = None
-            for attempt in range(retries):
-                written = 0
+            return await self._send_command_locked(message, retries=retries)
+
+    async def _send_command_locked(self, message, retries=3) -> bool:
+        """Send a command while the caller already holds ``self._lock``."""
+        message_to_send = copy.deepcopy(message)
+        last_error = None
+        for attempt in range(retries):
+            written = 0
+            try:
+                await self._connect()
+                crc = crc_hqx(bytearray(message_to_send[:-2]), 0x1D0F)
+                crc_bytes = crc.to_bytes(2, byteorder='big')
+                message_to_send[-2] = crc_bytes[0]
+                message_to_send[-1] = crc_bytes[1]
+                _LOGGER.info(
+                    'Send command: %s',
+                    hexlify(bytearray(message_to_send), " ")
+                )
+
+                self._response_event = asyncio.Event()
+                if (
+                    len(message_to_send) > 5
+                    and message_to_send[2] == 0xA2
+                ):
+                    self._expected_statistics_start = (
+                        message_to_send[4] << 8
+                    ) | message_to_send[5]
+                    self._expected_parameter = None
+                elif (
+                    len(message_to_send) > 5
+                    and message_to_send[2] == 0x95
+                ):
+                    self._expected_statistics_start = None
+                    self._expected_parameter = (
+                        message_to_send[4] << 8
+                    ) | message_to_send[5]
+                else:
+                    self._expected_statistics_start = None
+                    self._expected_parameter = None
+
+                response_received = False
                 try:
-                    await self._connect()
-                    crc = crc_hqx(bytearray(message_to_send[:-2]), 0x1D0F)
-                    crc_bytes = crc.to_bytes(2, byteorder='big')
-                    message_to_send[-2] = crc_bytes[0]
-                    message_to_send[-1] = crc_bytes[1]
-                    _LOGGER.info(
-                        'Send command: %s',
-                        hexlify(bytearray(message_to_send), " ")
-                    )
-
-                    self._response_event = asyncio.Event()
-                    if (
-                        len(message_to_send) > 5
-                        and message_to_send[2] == 0xA2
-                    ):
-                        self._expected_statistics_start = (
-                            message_to_send[4] << 8
-                        ) | message_to_send[5]
-                    else:
-                        self._expected_statistics_start = None
-
-                    response_received = False
+                    # The machine ignores any write longer than 20 bytes
+                    # (ATT MTU 23). Coffee Link splits longer frames into
+                    # 20-byte writes and the machine reassembles them by
+                    # the frame's length byte, so do the same.
+                    data = bytearray(message_to_send)
+                    step = MAX_WRITE_LENGTH
                     try:
-                        # The machine ignores any write longer than 20 bytes
-                        # (ATT MTU 23). Coffee Link splits longer frames into
-                        # 20-byte writes and the machine reassembles them by
-                        # the frame's length byte, so do the same.
-                        data = bytearray(message_to_send)
-                        step = MAX_WRITE_LENGTH
-                        try:
-                            for start in range(0, len(data), step):
-                                written += 1
-                                await self._client.write_gatt_char(
-                                    CONTROLL_CHARACTERISTIC,
-                                    data[start:start + step],
-                                )
-                        except BaseException as error:
-                            if (len(data) > step
-                                    and not isinstance(
-                                        error,
-                                        (
-                                            BleakError,
-                                            asyncio.TimeoutError,
-                                            TimeoutError,
-                                        ),
-                                    )):
-                                # Stopped partway through a frame: drop the
-                                # connection, or the machine would take the
-                                # next command as the rest of this one.
-                                # (Handled errors disconnect below anyway.)
-                                self.connected = False
-                                await self._drop_client()
-                            raise
-                        try:
-                            await asyncio.wait_for(
-                                self._response_event.wait(),
-                                timeout=10,
+                        for start in range(0, len(data), step):
+                            written += 1
+                            await self._client.write_gatt_char(
+                                CONTROLL_CHARACTERISTIC,
+                                data[start:start + step],
                             )
-                            response_received = True
-                        except asyncio.TimeoutError:
-                            _LOGGER.warning(
-                                'Timeout waiting for a reply to the %s '
-                                'command: %s',
-                                describe_command(message_to_send),
-                                hexlify(bytearray(message_to_send), " ")
-                            )
-                    finally:
-                        self._response_event = None
-                        self._expected_statistics_start = None
-
-                    return response_received
-                except (
-                    BleakError,
-                    asyncio.TimeoutError,
-                    TimeoutError,
-                ) as error:
-                    self.connected = False
-                    last_error = error
-                    if isinstance(error, BleakError):
-                        level = (
-                            logging.DEBUG
-                            if isinstance(error, DeviceNotVisible)
-                            else logging.WARNING
+                    except BaseException as error:
+                        if (len(data) > step
+                                and not isinstance(
+                                    error,
+                                    (
+                                        BleakError,
+                                        asyncio.TimeoutError,
+                                        TimeoutError,
+                                    ),
+                                )):
+                            # Stopped partway through a frame: drop the
+                            # connection, or the machine would take the
+                            # next command as the rest of this one.
+                            # (Handled errors disconnect below anyway.)
+                            self.connected = False
+                            await self._drop_client()
+                        raise
+                    try:
+                        await asyncio.wait_for(
+                            self._response_event.wait(),
+                            timeout=10,
                         )
-                        _LOGGER.log(
-                            level,
-                            'BleakError: %s (attempt %d)',
-                            error,
-                            attempt + 1,
-                        )
-                    else:
+                        response_received = True
+                    except asyncio.TimeoutError:
                         _LOGGER.warning(
-                            'BLE timeout: %s (attempt %d)',
-                            error,
-                            attempt + 1,
-                        )
-                    await self._drop_client()
-                    if written and _is_beverage_start(message_to_send):
-                        # The machine may already have the whole frame, and a
-                        # beverage start is not safe to repeat
-                        _LOGGER.warning(
-                            'Not retrying the %s command: a write failed '
-                            'after sending began, so the machine may '
-                            'already have it',
+                            'Timeout waiting for a reply to the %s '
+                            'command: %s',
                             describe_command(message_to_send),
+                            hexlify(bytearray(message_to_send), " ")
                         )
-                        return False
-                    await asyncio.sleep(2)
+                finally:
+                    self._response_event = None
+                    self._expected_statistics_start = None
+                    self._expected_parameter = None
 
-            _LOGGER.error(
-                'Failed to send the %s command to %s (%s) after %d '
-                'attempts: %s',
-                describe_command(message_to_send),
-                self.name or DEFAULT_DEVICE_NAME,
-                self.mac,
-                retries,
-                last_error,
-            )
-            return False
+                return response_received
+            except (
+                BleakError,
+                asyncio.TimeoutError,
+                TimeoutError,
+            ) as error:
+                self.connected = False
+                last_error = error
+                if isinstance(error, BleakError):
+                    level = (
+                        logging.DEBUG
+                        if isinstance(error, DeviceNotVisible)
+                        else logging.WARNING
+                    )
+                    _LOGGER.log(
+                        level,
+                        'BleakError: %s (attempt %d)',
+                        error,
+                        attempt + 1,
+                    )
+                else:
+                    _LOGGER.warning(
+                        'BLE timeout: %s (attempt %d)',
+                        error,
+                        attempt + 1,
+                    )
+                await self._drop_client()
+                if written and _is_beverage_start(message_to_send):
+                    # The machine may already have the whole frame, and a
+                    # beverage start is not safe to repeat
+                    _LOGGER.warning(
+                        'Not retrying the %s command: a write failed '
+                        'after sending began, so the machine may '
+                        'already have it',
+                        describe_command(message_to_send),
+                    )
+                    return False
+                await asyncio.sleep(2)
+
+        _LOGGER.error(
+            'Failed to send the %s command to %s (%s) after %d '
+            'attempts: %s',
+            describe_command(message_to_send),
+            self.name or DEFAULT_DEVICE_NAME,
+            self.mac,
+            retries,
+            last_error,
+        )
+        return False
 
     async def _drop_client(self) -> None:
         """Disconnect and forget the BLE client."""
