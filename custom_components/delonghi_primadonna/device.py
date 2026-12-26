@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from binascii import crc_hqx, hexlify
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntFlag
@@ -373,6 +374,7 @@ class DelongiPrimadonna:
         self._last_stats_request = 0.0
         self._stats_lock = asyncio.Lock()
         self._switches_raw: int | None = None
+        self._switches_listeners: list[Callable[[], None]] = []
         self._last_switches_request: float | None = None
         self._switches_task: asyncio.Task | None = None
         # None until the first monitor frame (0x75/0x70) reports the state
@@ -686,12 +688,27 @@ class DelongiPrimadonna:
         finally:
             self._connecting = False
 
+    def add_switches_listener(
+        self, callback: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Register a callback invoked when the confirmed settings byte
+        changes."""
+        self._switches_listeners.append(callback)
+
+        def _remove() -> None:
+            if callback in self._switches_listeners:
+                self._switches_listeners.remove(callback)
+
+        return _remove
+
     def _apply_switches_raw(self, raw: int) -> None:
         """Store a confirmed settings byte and mirror it to switch flags."""
         self._switches_raw = raw
         self.switches.cup_light = bool(raw & SWITCH_BIT_CUP_LIGHT)
         self.switches.sounds = bool(raw & SWITCH_BIT_SOUNDS)
         self.switches.energy_save = bool(raw & SWITCH_BIT_ENERGY_SAVE)
+        for listener in tuple(self._switches_listeners):
+            listener()
 
     def _handle_parameter_data(self, value: bytes) -> None:
         """Handle a parameter read response (0x95).
@@ -739,6 +756,10 @@ class DelongiPrimadonna:
             written = await self._send_command_locked(hex_command)
             if written:
                 self._apply_switches_raw(target)
+            else:
+                # Write may have been applied despite a lost reply; force a
+                # fresh 0x95 read before the next settings write.
+                self._switches_raw = None
             return written
 
     async def update_switches(self) -> None:
@@ -861,11 +882,14 @@ class DelongiPrimadonna:
             and response_start is not None
             and response_start >= expected_statistics_start
         )
+        response_parameter = (
+            ((value[4] << 8) | value[5])
+            if answer_id == 0x95 and len(value) >= 12
+            else None
+        )
         parameter_response_matches = (
             expected_parameter is not None
-            and answer_id == 0x95
-            and len(value) >= 12
-            and ((value[4] << 8) | value[5]) == expected_parameter
+            and response_parameter == expected_parameter
         )
 
         if answer_id in [0x75, 0x70]:
@@ -910,7 +934,15 @@ class DelongiPrimadonna:
                     response_start,
                 )
         elif answer_id == 0x95:
-            self._handle_parameter_data(value)
+            if parameter_response_matches:
+                self._handle_parameter_data(value)
+            else:
+                _LOGGER.debug(
+                    "Ignoring unexpected parameter response: "
+                    "expected %s, got %s",
+                    expected_parameter,
+                    response_parameter,
+                )
 
         if (
             self._response_event is not None

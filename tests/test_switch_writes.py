@@ -406,8 +406,103 @@ async def test_parameter_correlation_matches_only_expected_parameter():
     assert device._switches_raw == 0xB5
 
 
-async def test_switch_refreshes_entity_state_after_write():
-    """Settings-backed switch pushes updated state once the write finishes."""
+async def test_late_0x95_reply_without_active_waiter_is_ignored():
+    """Late 0x95 replies without an active waiter must not clobber state."""
+    device = DelongiPrimadonna(CONFIG, None)
+
+    async def no_event(_value):
+        return None
+
+    device._event_trigger = no_event
+    device._apply_switches_raw(0xBD)
+    device._expected_parameter = None
+
+    await device._handle_data(
+        None, make_parameter_frame(PARAM_SWITCHES, 0x81)
+    )
+
+    assert device._switches_raw == 0xBD
+    assert device.switches.cup_light is True
+    assert device.switches.sounds is True
+    assert device.switches.energy_save is True
+
+
+async def test_unconfirmed_write_invalidates_cached_settings_byte():
+    """Unconfirmed 0x90 clears _switches_raw so the next write reads fresh."""
+    hass = FakeHass()
+    device = DelongiPrimadonna(CONFIG, hass)
+
+    class UnconfirmedFirstWriteClient:
+        is_connected = True
+
+        def __init__(self):
+            self.sent_cmd_ids: list[int] = []
+            self.written_settings: list[int] = []
+            self.read_byte = 0xBD
+            self.reply_to_write = False
+            self.tasks: list[asyncio.Task] = []
+
+        async def write_gatt_char(self, _characteristic, data):
+            frame = bytes(data)
+            self.sent_cmd_ids.append(frame[2])
+            if frame[2] == 0x95:
+                self.tasks.append(
+                    asyncio.create_task(
+                        device._process_raw_data(
+                            None,
+                            make_parameter_frame(
+                                PARAM_SWITCHES, self.read_byte
+                            ),
+                        )
+                    )
+                )
+            elif frame[2] == 0x90:
+                self.written_settings.append(frame[9])
+                if self.reply_to_write:
+                    self.tasks.append(
+                        asyncio.create_task(
+                            device._process_raw_data(
+                                None, make_write_ack_frame()
+                            )
+                        )
+                    )
+
+        async def disconnect(self):
+            self.is_connected = False
+
+    client = UnconfirmedFirstWriteClient()
+    device._client = client
+    device.connected = True
+    device._apply_switches_raw(0xB5)
+
+    original_wait_for = device_module.asyncio.wait_for
+
+    async def fast_wait_for(awaitable, timeout):
+        return await original_wait_for(awaitable, timeout=0.05)
+
+    device_module.asyncio.wait_for = fast_wait_for
+    try:
+        # First write gets no reply; machine applied 0xBD anyway
+        await device.cup_light_on()
+        assert device._switches_raw is None
+        assert client.written_settings == [0xBD]
+
+        # Next write must issue a fresh 0x95 read (gets 0xBD) before writing
+        client.reply_to_write = True
+        await device.energy_save_off()
+        await asyncio.gather(*client.tasks)
+    finally:
+        device_module.asyncio.wait_for = original_wait_for
+
+    assert client.sent_cmd_ids == [0x90, 0x95, 0x90]
+    assert client.written_settings == [0xBD, 0xAD]
+    assert device._switches_raw == 0xAD
+    assert device.switches.cup_light is True
+    assert device.switches.energy_save is False
+
+
+async def test_sibling_switches_refresh_when_settings_byte_updates():
+    """All registered settings-backed switches refresh when 0x3F updates."""
     hass = FakeHass()
     device = DelongiPrimadonna(CONFIG, hass)
     client = DelayedSettingsClient(device, initial_byte=0xB5)
@@ -415,16 +510,46 @@ async def test_switch_refreshes_entity_state_after_write():
     device._client = client
     device.connected = True
 
-    switch = DelongiPrimadonnaCupLightSwitch(device, hass)
-    switch.entity_id = "switch.test_cup_light"
-    wrote_states: list[bool] = []
-    switch.async_write_ha_state = lambda: wrote_states.append(switch.is_on)
+    cup_light = DelongiPrimadonnaCupLightSwitch(device, hass)
+    sounds = DelongiPrimadonnaSoundsSwitch(device, hass)
+    power_save = DelongiPrimadonnaPowerSaveSwitch(device, hass)
 
-    await switch.async_turn_on()
+    updates: dict[str, list[bool]] = {
+        "cup_light": [],
+        "sounds": [],
+        "power_save": [],
+    }
+    for key, entity in (
+        ("cup_light", cup_light),
+        ("sounds", sounds),
+        ("power_save", power_save),
+    ):
+        entity.entity_id = f"switch.test_{key}"
+
+        async def _no_last_state():
+            return None
+
+        entity.async_get_last_state = _no_last_state
+        entity.async_write_ha_state = (
+            lambda k=key, e=entity: updates[k].append(e.is_on)
+        )
+        await entity.async_added_to_hass()
+
+    # Toggling cup_light triggers a fresh 0x95 read (0xB5) then writes 0xBD;
+    # all sibling switches must receive the refreshed state immediately.
+    await cup_light.async_turn_on()
     await asyncio.gather(*hass.created_tasks, *client._reply_tasks)
 
-    assert wrote_states == [True]
+    assert updates["cup_light"][-1] is True
+    assert updates["sounds"][-1] is True
+    assert updates["power_save"][-1] is True
     assert device._switches_raw == 0xBD
+
+    # Unsubscribing on removal stops further callbacks
+    await sounds.async_will_remove_from_hass()
+    prev_count = len(updates["sounds"])
+    device._apply_switches_raw(0x81)
+    assert len(updates["sounds"]) == prev_count
 
 
 async def main():
@@ -434,7 +559,9 @@ async def main():
     await test_back_to_back_writes_preserve_both_bits_and_unmanaged_bits()
     await test_turn_off_only_clears_requested_bit()
     await test_parameter_correlation_matches_only_expected_parameter()
-    await test_switch_refreshes_entity_state_after_write()
+    await test_late_0x95_reply_without_active_waiter_is_ignored()
+    await test_unconfirmed_write_invalidates_cached_settings_byte()
+    await test_sibling_switches_refresh_when_settings_byte_updates()
 
 
 if __name__ == "__main__":

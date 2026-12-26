@@ -2,6 +2,7 @@
 
 import datetime
 import time
+from collections.abc import Callable
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -61,19 +62,35 @@ class SettingsBackedSwitch:
     issued once here and scheduled in the background by the device.
     """
 
+    _remove_switches_listener: Callable[[], None] | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to confirmed settings byte updates."""
+        await super().async_added_to_hass()
+        self._remove_switches_listener = self.device.add_switches_listener(
+            self._handle_switches_updated
+        )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unsubscribe from settings byte updates."""
+        if self._remove_switches_listener is not None:
+            self._remove_switches_listener()
+            self._remove_switches_listener = None
+        await super().async_will_remove_from_hass()
+
+    def _handle_switches_updated(self) -> None:
+        """Write refreshed switch state when registered in Home Assistant."""
+        if self.hass is not None and self.entity_id is not None:
+            self.async_write_ha_state()
+
     async def async_update(self) -> None:
         """Schedule a refresh of the settings parameter."""
         if self.device.connected:
             self.device.schedule_switches_update()
 
     def _schedule_switch_action(self, coro) -> None:
-        """Run a settings write in the background and refresh entity state."""
-        async def _run() -> None:
-            await coro
-            if self.hass is not None and self.entity_id is not None:
-                self.async_write_ha_state()
-
-        self.hass.async_create_task(_run())
+        """Run a settings write in the background."""
+        self.hass.async_create_task(coro)
 
 
 class DelongiPrimadonnaCupLightSwitch(
