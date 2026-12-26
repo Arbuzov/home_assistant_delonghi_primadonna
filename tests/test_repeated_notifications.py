@@ -82,10 +82,9 @@ def test_several_replies_in_a_row_with_repeats(device):
     parts = [p for f in frames for c in chunks(f) for p in (c, c)]
     result = feed(device, parts)
     # A repeated one-chunk frame is a complete frame; it stays harmless.
-    assert [f for f in result if f != STATUS_FRAME] == [
-        LONG_FRAME, TWO_CHUNK_FRAME, LONG_FRAME
+    assert result == [
+        LONG_FRAME, STATUS_FRAME, STATUS_FRAME, TWO_CHUNK_FRAME, LONG_FRAME
     ]
-    assert STATUS_FRAME in result
 
 
 def make_frame(content):
@@ -148,6 +147,38 @@ def test_status_gets_through_after_a_lost_chunk(device):
     assert feed(device, chunks(LONG_FRAME)) == [LONG_FRAME]
 
 
+@pytest.mark.parametrize("copies", [1, 2])
+@pytest.mark.parametrize(
+    "lost, next_frame",
+    [(LONG_FRAME, TWO_CHUNK_FRAME), (make_frame(bytes(200)), LONG_FRAME),
+     (make_frame(bytes(200)), EQUAL_CHUNKS_FRAME)],
+    ids=["two_chunks", "four_chunks", "equal_chunks"],
+)
+def test_shorter_reply_gets_through_after_a_lost_chunk(
+    device, lost, next_frame, copies
+):
+    # The new reply is too short to fill up the length of the old one.
+    assert feed(device, chunks(lost)[:1]) == []
+    parts = [c for c in chunks(next_frame) for _ in range(copies)]
+    assert feed(device, parts) == [next_frame]
+
+
+def test_many_repeated_short_chunks_stay_cheap(device, monkeypatch):
+    checks = []
+    has_valid_crc = device._has_valid_crc
+    monkeypatch.setattr(
+        device,
+        "_has_valid_crc",
+        lambda packet: checks.append(1) or has_valid_crc(packet),
+    )
+    # Each size fits the header, so every placement would be a candidate.
+    feed(device, [bytes([0xD0, 119])])
+    for value in range(1, 31):
+        checks.clear()
+        feed(device, [bytes([value, value])] * 3)
+        assert len(checks) <= 3 * device_module.MAX_CHUNK_PLACEMENTS
+
+
 def test_same_status_is_reported_every_time(device, clock):
     for _ in range(3):
         assert feed(device, [STATUS_FRAME]) == [STATUS_FRAME]
@@ -157,6 +188,8 @@ def test_same_status_is_reported_every_time(device, clock):
 def test_abandoned_frame_does_not_block_later_ones(device, clock):
     assert feed(device, chunks(LONG_FRAME)[:2]) == []
     clock[0] += 25
+    # The rest comes far too late and must not complete the old frame.
+    assert feed(device, chunks(LONG_FRAME)[2:]) == []
     assert feed(device, [STATUS_FRAME]) == [STATUS_FRAME]
 
 
