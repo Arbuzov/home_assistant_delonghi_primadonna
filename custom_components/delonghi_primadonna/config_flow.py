@@ -91,7 +91,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         config_entry: config_entries.ConfigEntry,
     ) -> OptionsFlowHandler:
         """Return the options flow handler."""
-        return OptionsFlowHandler()
+        return OptionsFlowHandler(
+            config_entry.options.get(
+                CONF_STATISTICS_INTERVAL, DEFAULT_STATISTICS_INTERVAL
+            )
+        )
 
     async def async_step_bluetooth(
         self, discovery_info: BluetoothServiceInfoBleak
@@ -175,13 +179,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class OptionsFlowHandler(config_entries.OptionsFlow):
     """Handle options for an existing entry.
 
-    The upstream version never reached Home Assistant: it was a module
-    function instead of ``ConfigFlow.async_get_options_flow``, assigned
-    ``self.config_entry`` (a read-only property in current Home Assistant)
-    and awaited ``async_update_entry``, which is not a coroutine. It now
-    offers the statistics interval only; name, MAC and model stay as set
-    up, as changing them needs the entry to be added again anyway.
+    Only the statistics interval is offered. The current value is passed in
+    because ``self.config_entry`` does not exist in Home Assistant 2023.7,
+    and assigning it is not allowed in current versions.
     """
+
+    def __init__(self, statistics_interval: int) -> None:
+        """Remember the interval to show in the form."""
+        self._statistics_interval = statistics_interval
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -191,15 +196,13 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
-        current = self.config_entry.options.get(
-            CONF_STATISTICS_INTERVAL, DEFAULT_STATISTICS_INTERVAL
-        )
         return self.async_show_form(
             step_id="init",
             data_schema=voluptuous.Schema(
                 {
                     voluptuous.Required(
-                        CONF_STATISTICS_INTERVAL, default=current
+                        CONF_STATISTICS_INTERVAL,
+                        default=self._statistics_interval,
                     ): NumberSelector(
                         NumberSelectorConfig(
                             min=MIN_STATISTICS_INTERVAL,
