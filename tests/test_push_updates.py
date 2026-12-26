@@ -63,9 +63,13 @@ class RecordingClient:
 class FailingClient(RecordingClient):
     """Every write fails after it has started going out."""
 
+    def __init__(self, error=None):
+        super().__init__()
+        self.error = error or BleakError("lost")
+
     async def write_gatt_char(self, _characteristic, message):
         self.writes.append(bytes(message))
-        raise BleakError("lost")
+        raise self.error
 
     async def disconnect(self):
         return None
@@ -219,6 +223,21 @@ async def test_failed_beverage_start_still_starts_fast_status(monkeypatch):
     await device.cancel_status_update()
 
 
+async def test_timed_out_beverage_start_still_starts_fast_status(
+        monkeypatch):
+    """A write that times out may have reached the machine too."""
+    monkeypatch.setattr(device_module, "FAST_STATUS_INTERVAL", 3600)
+    client = FailingClient(TimeoutError("write timed out"))
+    device = make_device(FakeHass(), client)
+
+    assert await device.send_command(RISTRETTO_START) is False
+
+    assert len(client.writes) == 1  # not resent
+    assert device._fast_status_task is not None
+    assert not device._fast_status_task.done()
+    await device.cancel_status_update()
+
+
 async def test_other_commands_do_not_request_fast_status(monkeypatch):
     monkeypatch.setattr("asyncio.wait_for", no_reply)
     device = make_device(client=RecordingClient())
@@ -343,6 +362,39 @@ async def test_fast_status_shares_the_request_in_flight(monkeypatch):
     await asyncio.wait_for(device._fast_status_task, 1)
 
     assert polls == [1000.0, 1004.0, 1008.0]
+
+
+async def test_fast_interval_counts_from_a_joined_request(monkeypatch):
+    """Joining a slow poll does not push the next request back."""
+    clock = Clock()
+    monkeypatch.setattr(device_module, "time",
+                        SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(device_module, "FAST_STATUS_INTERVAL", 5)
+    fake_sleep(monkeypatch, clock)
+    device = make_device(FakeHass())
+    gate = asyncio.Event()
+    polls = []
+
+    async def get_device_name():
+        polls.append(clock.now)
+        if len(polls) == 1:
+            await gate.wait()
+
+    device.get_device_name = get_device_name
+    # A regular poll starts at +0 s; the fast loop joins it at +5 s.
+    device.schedule_status_update()
+    device._request_fast_status(8)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert clock.now == 1005.0
+    assert polls == [1000.0]
+
+    # It finishes at +6 s, already more than 5 s after it started.
+    clock.now = 1006.0
+    gate.set()
+    await asyncio.wait_for(device._fast_status_task, 1)
+
+    assert polls == [1000.0, 1006.0]
 
 
 def statistics_frame(params: dict[int, int]) -> bytes:

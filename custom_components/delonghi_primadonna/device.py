@@ -586,10 +586,12 @@ class DelongiPrimadonna:
             await asyncio.sleep(max(0.0, next_request - time.monotonic()))
             if time.monotonic() >= self._fast_status_until:
                 return
-            next_request = time.monotonic() + FAST_STATUS_INTERVAL
             # Counts as a poll (it sets _last_status_request), so the 30 s
             # entity poll does not add one straight after it.
             await self._start_status_request()
+            # Measured from the request's own start, which is before this
+            # loop woke up if a regular poll was already in flight.
+            next_request = self._last_status_request + FAST_STATUS_INTERVAL
 
     async def _run_status_update(self) -> None:
         """Run a managed status update."""
