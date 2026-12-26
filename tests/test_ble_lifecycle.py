@@ -592,7 +592,7 @@ async def test_statistics_task_deduplicates_and_cancels():
         await asyncio.Event().wait()
 
     device.update_statistics = statistics_update
-    device._last_stats_request = 0.0
+    device._last_stats_request = float('-inf')
 
     device.schedule_statistics_update()
     first_task = device._statistics_task
@@ -623,7 +623,7 @@ async def test_failed_statistics_attempt_is_throttled():
         return False
 
     device.get_statistics = failed_statistics
-    device._last_stats_request = 0.0
+    device._last_stats_request = float('-inf')
 
     before = time.monotonic()
     await device.update_statistics()
@@ -649,7 +649,7 @@ async def test_statistics_update_exception_is_contained_and_reschedulable():
         raise RuntimeError("statistics failed")
 
     device.update_statistics = failing_statistics_update
-    device._last_stats_request = 0.0
+    device._last_stats_request = float('-inf')
 
     device.schedule_statistics_update()
     first_task = device._statistics_task
@@ -1190,7 +1190,7 @@ async def test_standby_pauses_repeated_statistics_and_switches_polls():
 
     sent = []
 
-    async def fake_send(message, retries=3):
+    async def fake_send(message, retries=3, quiet_timeout=False):
         sent.append(message[2])
         # Return False on 0xA2 so update_statistics stops after one range
         return message[2] != 0xA2
@@ -1254,7 +1254,7 @@ async def test_switches_wait_for_first_monitor_frame():
 
     sent = []
 
-    async def fake_send(message, retries=3):
+    async def fake_send(message, retries=3, quiet_timeout=False):
         sent.append(message[2])
         return message[2] != 0xA2
 

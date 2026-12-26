@@ -11,6 +11,8 @@ import os
 import sys
 import time
 
+import pytest
+
 sys.path.append(
     os.path.abspath(
         os.path.join(
@@ -22,6 +24,7 @@ sys.path.append(
 )
 
 import delonghi_primadonna.device as device_module  # noqa: E402
+from delonghi_primadonna.const import CONF_STATISTICS_INTERVAL  # noqa: E402
 from delonghi_primadonna.device import (  # noqa: E402
     DEFAULT_STATISTICS_INTERVAL, MAX_STATISTICS_INTERVAL,
     MIN_STATISTICS_INTERVAL, STATISTICS_RANGE_BACKOFF,
@@ -232,8 +235,42 @@ async def test_options_flow_is_registered():
         config_flow.ConfigFlow.async_get_options_flow
         is not config_entries.ConfigFlow.async_get_options_flow
     )
-    handler = config_flow.ConfigFlow.async_get_options_flow(None)
+    handler = config_flow.ConfigFlow.async_get_options_flow(FakeEntry({}))
     assert isinstance(handler, config_flow.OptionsFlowHandler)
+
+
+class FakeEntry:
+    def __init__(self, options):
+        self.options = options
+
+
+@pytest.mark.parametrize(
+    "options, shown",
+    [
+        ({}, DEFAULT_STATISTICS_INTERVAL),
+        ({CONF_STATISTICS_INTERVAL: 300}, 300),
+    ],
+)
+async def test_options_form_opens_and_saves(options, shown):
+    """The form must open on every supported Home Assistant version.
+
+    The handler is used as created, without ``config_entry``: the options
+    flow of Home Assistant 2023.7 does not provide it.
+    """
+    handler = config_flow.ConfigFlow.async_get_options_flow(
+        FakeEntry(options)
+    )
+
+    form = await handler.async_step_init()
+
+    assert form["type"] == "form"
+    assert form["step_id"] == "init"
+    assert form["data_schema"]({}) == {CONF_STATISTICS_INTERVAL: shown}
+
+    result = await handler.async_step_init({CONF_STATISTICS_INTERVAL: 600})
+
+    assert result["type"] == "create_entry"
+    assert result["data"] == {CONF_STATISTICS_INTERVAL: 600}
 
 
 async def test_statistics_timeout_is_logged_at_debug(caplog):
@@ -287,9 +324,9 @@ async def test_waking_up_clears_pauses_collected_in_standby():
     device = make_device(hass)
     calls = []
     receive_status(device, 0)
-    fake_statistics(device, calls, silent=set(ALL_STARTS))
-    await run_batch(device)
-    await run_batch(device)
+    for start in ALL_STARTS:
+        for _ in range(2):
+            device._statistics_range_timed_out(start)
     assert set(device._range_paused_until) == set(ALL_STARTS)
 
     calls.clear()
