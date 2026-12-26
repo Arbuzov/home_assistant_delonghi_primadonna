@@ -375,6 +375,9 @@ class DelongiPrimadonna:
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
         self.statistics: dict[int, int | float] = {}
+        # Parameters received since the current statistics batch began.
+        # self.statistics also holds values from earlier batches.
+        self._batch_parameters: set[int] = set()
         self._last_stats_request = 0.0
         self._stats_lock = asyncio.Lock()
         self._switches_raw: int | None = None
@@ -1357,6 +1360,7 @@ class DelongiPrimadonna:
         pid = (data[4] << 8) | data[5]
         val = int.from_bytes(data[6:10], byteorder='big')
         self.statistics[pid] = val
+        self._batch_parameters.add(pid)
         _LOGGER.debug(
             "Statistics Parser.Parsed (Implicit): ID %s = %s", pid, val
         )
@@ -1373,6 +1377,7 @@ class DelongiPrimadonna:
                 byteorder='big'
             )
             self.statistics[pid] = val
+            self._batch_parameters.add(pid)
             _LOGGER.debug(
                 "Statistics Parser.Parsed (Explicit): ID %s = %s", pid, val
             )
@@ -1383,6 +1388,10 @@ class DelongiPrimadonna:
         if 106 in self.statistics:
             water_ml = self.statistics.get(106, 0)
             self.statistics[10106] = round(water_ml / 2000.0, 2)
+
+        # Here rather than at the end of the batch, so a later request that
+        # times out does not hold back a total whose inputs are both in.
+        self._update_combined_totals()
 
     async def update_statistics(self) -> None:
         """Update statistics with throttling."""
@@ -1398,6 +1407,7 @@ class DelongiPrimadonna:
                 return
 
             self._last_stats_request = current_time
+            self._batch_parameters.clear()
             # Start sparse statistics sequence at parameter 100
             if not await self.get_statistics(100, 10):
                 return
@@ -1426,28 +1436,36 @@ class DelongiPrimadonna:
             # Covers: 3077-3080 (3077 is combined with 3000 for total coffee)
             if not await self.get_statistics(3077, 4):
                 return
-            self._update_combined_totals()
-            self._notify_listeners()
+            if 3077 not in self._batch_parameters:
+                # The reply started at a later address, so the machine has
+                # no 3077. (A timeout returned above and confirms nothing.)
+                self._update_combined_totals(has_3077=False)
+                self._notify_listeners()
             await asyncio.sleep(0.3)
 
-    def _update_combined_totals(self) -> None:
-        """Add up the totals that span more than one statistics range.
+    def _update_combined_totals(self, has_3077: bool = True) -> None:
+        """Add up the totals whose inputs all arrived in this batch.
 
-        Only called once every range in the batch has answered. Adding
-        them up as each reply arrives would publish a part-total after a
-        restart (3000 alone, before 3077 is known), which a
-        TOTAL_INCREASING sensor records as a meter reset. Machines without
-        parameter 3077 answer that request with a later start address, so
-        their total is 3000 alone. If a range fails, the previous totals
-        stay until the next complete batch.
+        A reply may start later than the address requested, so an answered
+        request does not mean its first parameter was in the reply. When an
+        input is missing the previous total stays: counting it as zero
+        would publish a part-total, which a TOTAL_INCREASING sensor records
+        as a meter reset.
+
+        ``has_3077`` is False once the machine has shown that it has no
+        parameter 3077; its total coffee is then 3000 alone.
         """
-        if 3000 in self.statistics or 3077 in self.statistics:
-            total = self.statistics.get(3000, 0) + self.statistics.get(3077, 0)
+        received = self._batch_parameters
+        if 3000 in received and (3077 in received or not has_3077):
+            total = self.statistics[3000]
+            if 3077 in received:
+                total += self.statistics[3077]
             self.statistics[-3077] = total
 
-        if 3001 in self.statistics or 3003 in self.statistics:
-            total = self.statistics.get(3001, 0) + self.statistics.get(3003, 0)
-            self.statistics[-3003] = total
+        if 3001 in received and 3003 in received:
+            self.statistics[-3003] = (
+                self.statistics[3001] + self.statistics[3003]
+            )
 
     async def get_statistics(self, start_index: int, count: int) -> bool:
         """Get statistics from the machine"""

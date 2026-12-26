@@ -4,6 +4,7 @@ requested every few seconds while a beverage is being made."""
 import asyncio
 import os
 import sys
+from binascii import crc_hqx
 from types import SimpleNamespace
 
 sys.path.append(
@@ -24,6 +25,9 @@ from delonghi_primadonna.const import DEBUG  # noqa: E402
 from delonghi_primadonna.device import (  # noqa: E402
     FAST_STATUS_AFTER_DISPENSING, FAST_STATUS_AFTER_START, DelongiPrimadonna,
     _build_stop_command)
+from delonghi_primadonna.sensor import (  # noqa: E402
+    DelongiPrimadonnaStatisticsSensor, DelongiPrimadonnaUtilitySensor)
+from homeassistant.helpers.restore_state import RestoreEntity  # noqa: E402
 
 CONFIG = {
     "mac": "00:11:22:33:44:55",
@@ -341,66 +345,216 @@ async def test_fast_status_shares_the_request_in_flight(monkeypatch):
     assert polls == [1000.0, 1004.0, 1008.0]
 
 
-def statistics_device(monkeypatch, replies):
-    """A device whose statistics ranges answer from ``replies``.
+def statistics_frame(params: dict[int, int]) -> bytes:
+    """Build a CRC-valid 0xA2 reply holding ``params`` in order."""
+    body = b"".join(
+        pid.to_bytes(2, "big") + value.to_bytes(4, "big")
+        for pid, value in params.items()
+    )
+    frame = bytes([0xD0, len(body) + 5, 0xA2, 0x0F]) + body
+    return frame + crc_hqx(frame, 0x1D0F).to_bytes(2, "big")
 
-    ``replies`` maps a range's start to the parameters it sets, or to
-    None for a range that gets no answer.
+
+class StatisticsClient:
+    """Answers each statistics request with a frame from ``replies``.
+
+    ``replies`` maps the requested start address to the parameters in the
+    reply, or to None for a request that times out.
     """
+
+    is_connected = True
+
+    def __init__(self, device, replies):
+        self.device = device
+        self.replies = replies
+        self.requests = []
+
+    async def write_gatt_char(self, _characteristic, message):
+        start = (message[4] << 8) | message[5]
+        self.requests.append(start)
+        params = self.replies.get(start, {start: 0})
+        if params is not None:
+            await self.device._process_raw_data(
+                None, statistics_frame(params))
+
+
+async def run_statistics_batch(monkeypatch, device, replies):
+    """Run one update_statistics batch; return the requested addresses."""
+    real_wait_for = asyncio.wait_for
+
     async def no_sleep(_delay):
         return None
 
-    monkeypatch.setattr(device_module.asyncio, "sleep", no_sleep)
-    device = make_device()
+    async def short_wait_for(awaitable, timeout):
+        return await real_wait_for(awaitable, 0.01)
+
+    client = StatisticsClient(device, replies)
+    device._client = client
+
+    async def fake_connect():
+        return None
+
+    device._connect = fake_connect
     device._last_stats_request = device_module.time.monotonic() - 61
+    with monkeypatch.context() as patch:
+        patch.setattr(device_module.asyncio, "sleep", no_sleep)
+        patch.setattr(device_module.asyncio, "wait_for", short_wait_for)
+        await device.update_statistics()
+    return client.requests
+
+
+def watch_coffee_total(device):
+    """Record the coffee total each time the entities are notified."""
     seen = []
     device.add_listener(
         lambda: seen.append(device.statistics.get(-3077)))
-
-    async def get_statistics(start_index, _count):
-        params = replies.get(start_index, {})
-        if params is None:
-            return False
-        device.statistics.update(params)
-        # Each reply notifies the entities, as _handle_data does.
-        device._notify_listeners()
-        return True
-
-    device.get_statistics = get_statistics
-    return device, seen
+    return seen
 
 
-async def test_coffee_total_waits_for_every_range(monkeypatch):
+async def add_coffee_sensor(monkeypatch, device, period=None, restored=None,
+                            start_value=None):
+    """Add a Total, Daily or Weekly Coffee sensor to ``device``.
+
+    Returns the sensor and the list of states it writes.
+    """
+    if period is None:
+        sensor = DelongiPrimadonnaStatisticsSensor(
+            device, None, "total_coffee", -3077, "Total Coffee")
+    else:
+        sensor = DelongiPrimadonnaUtilitySensor(
+            device, None, f"{period}_coffee", -3077, "Coffee",
+            period=period)
+
+    last_state = None
+    if restored is not None:
+        last_state = SimpleNamespace(state=restored, attributes={})
+        if period is not None:
+            last_state.attributes = {
+                "start_value": start_value,
+                "last_period_id": sensor._current_period_id,
+            }
+
+    async def get_last_state():
+        return last_state
+
+    async def no_restore(_self):
+        return None
+
+    monkeypatch.setattr(RestoreEntity, "async_added_to_hass", no_restore)
+    sensor.async_get_last_state = get_last_state
+    written = []
+    sensor.async_write_ha_state = lambda: written.append(sensor.native_value)
+    await sensor.async_added_to_hass()
+    return sensor, written
+
+
+async def test_coffee_total_waits_for_both_inputs(monkeypatch):
     """No part-total (3000 alone) is published after a restart."""
-    device, seen = statistics_device(
-        monkeypatch, {3000: {3000: 100}, 3077: {3077: 20}})
+    device = make_device()
+    seen = watch_coffee_total(device)
 
-    await device.update_statistics()
+    await run_statistics_batch(
+        monkeypatch, device, {3000: {3000: 100}, 3077: {3077: 20}})
 
-    # The total stays unknown, so the sensor keeps its restored value,
-    # until both ranges are in.
-    assert seen == [None, None, None, None, None, 120]
-    assert device.statistics[-3077] == 120
+    # Unknown until 3077 is in, so the sensor keeps its restored value.
+    assert seen == [None, None, None, None, 120]
 
 
 async def test_coffee_total_without_parameter_3077(monkeypatch):
-    """A machine without 3077 answers that range with later parameters."""
-    device, _seen = statistics_device(
-        monkeypatch, {3000: {3000: 100}, 3077: {23000: 5}})
+    """A later start address confirms that the machine has no 3077."""
+    device = make_device()
+    seen = watch_coffee_total(device)
 
-    await device.update_statistics()
+    await run_statistics_batch(
+        monkeypatch, device, {3000: {3000: 100}, 3077: {23000: 5}})
 
-    assert device.statistics[-3077] == 100
+    assert seen[-1] == 100
 
 
-async def test_coffee_total_kept_when_a_range_fails(monkeypatch):
-    device, seen = statistics_device(
-        monkeypatch, {3000: {3000: 100}, 3077: None})
+async def test_coffee_total_kept_when_3077_times_out(monkeypatch):
+    """A timeout does not confirm that the machine has no 3077."""
+    device = make_device()
+    seen = watch_coffee_total(device)
 
-    await device.update_statistics()
+    requests = await run_statistics_batch(
+        monkeypatch, device, {3000: {3000: 100}, 3077: None})
 
-    assert -3077 not in device.statistics
+    assert requests == [100, 110, 3000, 3017, 3077]
     assert set(seen) == {None}
+
+
+async def test_coffee_sensors_when_3000_is_missing(monkeypatch):
+    """A 3000 reply that starts at 3001 does not count 3000 as zero."""
+    device = make_device()
+    _, total = await add_coffee_sensor(monkeypatch, device, restored="69")
+    # Newly enabled, so they take their baseline from the first total.
+    daily, daily_states = await add_coffee_sensor(
+        monkeypatch, device, "daily")
+    weekly, weekly_states = await add_coffee_sensor(
+        monkeypatch, device, "weekly")
+
+    requests = await run_statistics_batch(
+        monkeypatch, device,
+        {3000: {3001: 5, 3003: 2}, 3077: {3077: 10}})
+
+    assert requests == [100, 110, 3000, 3017, 3077]
+    assert set(total) == {69}
+    assert set(daily_states) == set(weekly_states) == {None}
+
+    # The next complete batch sets the baseline: no false 60 coffees.
+    await run_statistics_batch(
+        monkeypatch, device, {3000: {3000: 60}, 3077: {3077: 10}})
+
+    assert total[-1] == 70
+    assert daily_states[-1] == weekly_states[-1] == 0
+    assert daily._start_value == weekly._start_value == 70
+
+
+async def test_coffee_sensors_when_an_unrelated_range_times_out(monkeypatch):
+    """Both inputs in one reply are enough, whatever 3017 does."""
+    device = make_device()
+    _, total = await add_coffee_sensor(monkeypatch, device, restored="69")
+    _, daily = await add_coffee_sensor(
+        monkeypatch, device, "daily", restored="9", start_value=60)
+    _, weekly = await add_coffee_sensor(
+        monkeypatch, device, "weekly", restored="19", start_value=50)
+
+    requests = await run_statistics_batch(
+        monkeypatch, device,
+        {3000: {3000: 60, 3077: 10}, 3017: None})
+
+    assert requests == [100, 110, 3000, 3017]
+    assert total[-1] == 70
+    assert daily[-1] == 10
+    assert weekly[-1] == 20
+
+
+async def test_coffee_total_ignores_inputs_from_earlier_batches(monkeypatch):
+    device = make_device()
+    await run_statistics_batch(
+        monkeypatch, device, {3000: {3000: 60}, 3077: {3077: 10}})
+    assert device.statistics[-3077] == 70
+
+    # 3000 = 60 is still in device.statistics, but not from this batch.
+    await run_statistics_batch(
+        monkeypatch, device, {3000: {3001: 5}, 3077: {3077: 11}})
+
+    assert device.statistics[-3077] == 70
+
+
+async def test_milk_total_needs_both_inputs(monkeypatch):
+    device = make_device()
+    await run_statistics_batch(
+        monkeypatch, device, {3000: {3000: 60, 3001: 5, 3003: 2}})
+    assert device.statistics[-3003] == 7
+
+    # 3001 or 3003 missing: the previous total stays.
+    await run_statistics_batch(
+        monkeypatch, device, {3000: {3000: 60, 3001: 6}})
+    assert device.statistics[-3003] == 7
+    await run_statistics_batch(
+        monkeypatch, device, {3000: {3002: 1, 3003: 3}})
+    assert device.statistics[-3003] == 7
 
 
 async def test_fast_status_is_cancelled_on_unload(monkeypatch):
