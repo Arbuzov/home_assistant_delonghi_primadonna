@@ -11,12 +11,18 @@ import voluptuous
 from homeassistant import config_entries
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.const import CONF_MAC, CONF_MODEL, CONF_NAME
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
-from homeassistant.helpers.selector import (SelectOptionDict, SelectSelector,
+from homeassistant.helpers.selector import (NumberSelector,
+                                            NumberSelectorConfig,
+                                            NumberSelectorMode,
+                                            SelectOptionDict, SelectSelector,
                                             SelectSelectorConfig,
                                             SelectSelectorMode)
 
-from .const import DOMAIN
+from .const import CONF_STATISTICS_INTERVAL, DOMAIN
+from .device import (DEFAULT_STATISTICS_INTERVAL, MAX_STATISTICS_INTERVAL,
+                     MIN_STATISTICS_INTERVAL)
 from .model import get_machine_models_by_connection, guess_machine_model
 
 _LOGGER = logging.getLogger(__name__)
@@ -78,6 +84,18 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def __init__(self):
         self._schema = STEP_USER_DATA_SCHEMA
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> OptionsFlowHandler:
+        """Return the options flow handler."""
+        return OptionsFlowHandler(
+            config_entry.options.get(
+                CONF_STATISTICS_INTERVAL, DEFAULT_STATISTICS_INTERVAL
+            )
+        )
 
     async def async_step_bluetooth(
         self, discovery_info: BluetoothServiceInfoBleak
@@ -159,55 +177,41 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
-    """Handle options for existing entry."""
+    """Handle options for an existing entry.
 
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        """Initialize options flow."""
-        self.config_entry = config_entry
+    Only the statistics interval is offered. The current value is passed in
+    because ``self.config_entry`` does not exist in Home Assistant 2023.7,
+    and assigning it is not allowed in current versions.
+    """
+
+    def __init__(self, statistics_interval: int) -> None:
+        """Remember the interval to show in the form."""
+        self._statistics_interval = statistics_interval
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Manage the Delonghi configuration."""
+        """Manage the Delonghi options."""
 
-        if user_input is None:
-            data = self.config_entry.data
-            return self.async_show_form(
-                step_id="init",
-                data_schema=voluptuous.Schema(
-                    {
-                        voluptuous.Required(
-                            CONF_NAME, default=data.get(CONF_NAME)
-                        ): str,
-                        voluptuous.Required(
-                            CONF_MAC, default=data.get(CONF_MAC)
-                        ): str,
-                        voluptuous.Required(
-                            CONF_MODEL, default=data.get(CONF_MODEL)
-                        ): SelectSelector(
-                            SelectSelectorConfig(
-                                options=MODEL_OPTIONS,
-                                mode=SelectSelectorMode.DROPDOWN,
-                                sort=True,
-                            )
-                        ),
-                    }
-                ),
-            )
+        if user_input is not None:
+            return self.async_create_entry(title="", data=user_input)
 
-        await self.hass.config_entries.async_update_entry(
-            self.config_entry,
-            data=user_input,
+        return self.async_show_form(
+            step_id="init",
+            data_schema=voluptuous.Schema(
+                {
+                    voluptuous.Required(
+                        CONF_STATISTICS_INTERVAL,
+                        default=self._statistics_interval,
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=MIN_STATISTICS_INTERVAL,
+                            max=MAX_STATISTICS_INTERVAL,
+                            step=60,
+                            unit_of_measurement="s",
+                            mode=NumberSelectorMode.BOX,
+                        )
+                    ),
+                }
+            ),
         )
-        self.hass.async_create_task(
-            self.hass.config_entries.async_reload(self.config_entry.entry_id)
-        )
-        return self.async_create_entry(title="", data={})
-
-
-async def async_get_options_flow(
-    config_entry: config_entries.ConfigEntry,
-) -> OptionsFlowHandler:
-    """Return the options flow handler."""
-
-    return OptionsFlowHandler(config_entry)

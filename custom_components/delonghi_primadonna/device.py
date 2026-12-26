@@ -55,6 +55,28 @@ STATUS_UPDATE_TIMEOUT = 20
 # Seconds between two settings switch reads (0x95 / parameter 0x3f).
 SWITCHES_UPDATE_INTERVAL = 30
 
+# Seconds between two statistics batches. The counters change only when a
+# drink is made, so polling them every minute only keeps the BLE link busy.
+DEFAULT_STATISTICS_INTERVAL = 900
+MIN_STATISTICS_INTERVAL = 60
+MAX_STATISTICS_INTERVAL = 86400
+
+# Statistics ranges requested in one batch: (start parameter, count).
+STATISTICS_RANGES: tuple[tuple[int, int], ...] = (
+    (100, 10),   # sparse maintenance counters
+    # Kept at 110: 110-119 covers 111, the milk cleaning counter.
+    (110, 10),
+    (3000, 10),  # coffee beverage totals
+    (3017, 10),  # cold milk (3017), choco (3021), tea (3025)
+    (3077, 4),   # additional coffee totals, combined with 3000
+)
+# A range that times out this many times in a row is paused, so a machine
+# that does not answer one range no longer costs a 10 s wait every poll.
+STATISTICS_RANGE_MAX_FAILURES = 2
+# First pause of a failing range; it doubles with each further failure.
+STATISTICS_RANGE_BACKOFF = 1800
+STATISTICS_RANGE_MAX_BACKOFF = 6 * 3600
+
 
 class DeviceNotVisible(BleakError):
     """Home Assistant has no connectable Bluetooth device for the address.
@@ -370,7 +392,10 @@ class DelongiPrimadonna:
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
         self.statistics: dict[int, int | float] = {}
-        self._last_stats_request = 0.0
+        # Never requested yet. Not 0.0: time.monotonic() counts from host
+        # boot, so right after a reboot 0.0 would throttle the first batch
+        # for up to one statistics interval.
+        self._last_stats_request = float('-inf')
         self._stats_lock = asyncio.Lock()
         self._switches_raw: int | None = None
         self._expect_switches = False
@@ -384,6 +409,15 @@ class DelongiPrimadonna:
         self._status_task: asyncio.Task | None = None
         self._last_status_request: float | None = None
         self._initialization_task: asyncio.Task | None = None
+        # Seconds between statistics batches, set from the entry options.
+        self.statistics_interval = DEFAULT_STATISTICS_INTERVAL
+        # Per statistics range (keyed by start parameter): consecutive
+        # timeouts and the monotonic time until which it is paused.
+        self._range_failures: dict[int, int] = {}
+        self._range_paused_until: dict[int, float] = {}
+        # Whether the last send_command failure was a missing reply (the
+        # link works) rather than a BLE error (the link does not).
+        self._last_send_timed_out = False
         machine = get_machine_model(self.product_code)
         self.model = (
             machine.name if machine and machine.name else 'Prima Donna'
@@ -464,12 +498,25 @@ class DelongiPrimadonna:
         if task is not None and not task.done():
             return
 
-        if time.monotonic() - self._last_stats_request < 60:
+        if (
+            time.monotonic() - self._last_stats_request
+            < self.statistics_interval
+        ):
             return
 
         self._statistics_task = self._hass.async_create_background_task(
             self._run_statistics_update(),
             "delonghi statistics update",
+        )
+
+    def set_statistics_interval(self, seconds) -> None:
+        """Set the seconds between statistics batches, within bounds."""
+        try:
+            seconds = int(seconds)
+        except (TypeError, ValueError):
+            seconds = DEFAULT_STATISTICS_INTERVAL
+        self.statistics_interval = max(
+            MIN_STATISTICS_INTERVAL, min(MAX_STATISTICS_INTERVAL, seconds)
         )
 
     def schedule_status_update(self) -> None:
@@ -958,6 +1005,7 @@ class DelongiPrimadonna:
         # Start counting afresh once it wakes up.
         if self.switches.is_on and not was_on:
             self._profile_requests = 0
+            self._reset_statistics_backoff()
         if monitor_data.status > 0:
             self._in_standby = False
             self._stats_polled_in_standby = False
@@ -1228,18 +1276,30 @@ class DelongiPrimadonna:
         message = [int(x, 16) for x in command.split(' ')]
         await self.send_command(message)
 
-    async def send_command(self, message, retries=3) -> bool:
+    async def send_command(
+        self, message, retries=3, quiet_timeout=False
+    ) -> bool:
         """Serialize commands and report whether a reply arrived.
+
+        After a False return, ``_last_send_timed_out`` tells a missing reply
+        (the write went through) from a BLE failure. With ``quiet_timeout``
+        a missing reply is logged at debug level only, for callers that
+        report it themselves (see ``update_statistics``).
 
         Statistics match the requested range. A settings read needs the
         matching parameter. For other commands a reply can be an unrelated
         monitor frame and does not confirm that a change took effect.
         """
         async with self._lock:
-            return await self._send_command_locked(message, retries)
+            return await self._send_command_locked(
+                message, retries, quiet_timeout
+            )
 
-    async def _send_command_locked(self, message, retries: int) -> bool:
+    async def _send_command_locked(
+        self, message, retries: int, quiet_timeout: bool = False
+    ) -> bool:
         """Send a command while the caller holds the BLE lock."""
+        self._last_send_timed_out = False
         message_to_send = copy.deepcopy(message)
         last_error = None
         for attempt in range(retries):
@@ -1312,7 +1372,11 @@ class DelongiPrimadonna:
                         if self._expect_switches:
                             self._last_switches_read = self._response_event
                     except asyncio.TimeoutError:
-                        _LOGGER.warning(
+                        self._last_send_timed_out = True
+                        _LOGGER.log(
+                            logging.DEBUG
+                            if quiet_timeout
+                            else logging.WARNING,
                             'Timeout waiting for a reply to the %s '
                             'command: %s',
                             describe_command(message_to_send),
@@ -1446,43 +1510,92 @@ class DelongiPrimadonna:
                 return
 
             current_time = time.monotonic()
-            # Attempt statistics polling at most once every 60 seconds,
+            # Attempt statistics polling at most once per interval,
             # including failed attempts, to avoid repeated BLE retries.
-            if current_time - self._last_stats_request < 60:
+            if current_time - self._last_stats_request < min(
+                60, self.statistics_interval
+            ):
                 return
 
             self._last_stats_request = current_time
             if self._in_standby:
                 self._stats_polled_in_standby = True
-            # Start sparse statistics sequence at parameter 100
-            if not await self.get_statistics(100, 10):
-                return
-            await asyncio.sleep(0.3)
+            for start_index, count in STATISTICS_RANGES:
+                if self._range_paused_until.get(start_index, 0) > (
+                    time.monotonic()
+                ):
+                    continue
+                if await self.get_statistics(start_index, count):
+                    self._statistics_range_answered(start_index)
+                elif self._last_send_timed_out:
+                    # The link works but this range went unanswered: note
+                    # it and go on, so one silent range no longer starves
+                    # the others.
+                    self._statistics_range_timed_out(start_index)
+                else:
+                    # The link itself failed; the rest would fail too.
+                    return
+                await asyncio.sleep(0.3)
 
-            # Extended maintenance counters. Kept at 110 as on master:
-            # 110-119 covers 111, the milk cleaning counter that
-            # sensor.py actually reads. The PR moved the start to 111
-            # without explanation, which drops 110 and gains nothing.
-            if not await self.get_statistics(110, 10):
-                return
-            await asyncio.sleep(0.3)
+    def _reset_statistics_backoff(self) -> None:
+        """Forget all pauses and make the next statistics batch due.
 
-            # Coffee beverage totals (3000-3009)
-            if not await self.get_statistics(3000, 10):
-                return
-            await asyncio.sleep(0.3)
+        Called when the machine wakes up. In standby it often leaves
+        statistics requests unanswered, so the pauses collected there say
+        nothing about the running machine and would keep the counters
+        stale for hours after it was switched on.
+        """
+        self._range_failures.clear()
+        self._range_paused_until.clear()
+        self._last_stats_request = float('-inf')
 
-            # Request cold milk, choco and tea statistics
-            # Covers: 3017-3026 (3017=cold milk, 3021=choco, 3025=tea)
-            if not await self.get_statistics(3017, 10):
-                return
-            await asyncio.sleep(0.3)
+    def _statistics_range_answered(self, start_index: int) -> None:
+        """Reset the failure count of a range that answered."""
+        if self._range_failures.pop(start_index, 0) >= (
+            STATISTICS_RANGE_MAX_FAILURES
+        ):
+            _LOGGER.info(
+                "Statistics from parameter %d answer again", start_index
+            )
+        self._range_paused_until.pop(start_index, None)
 
-            # Request optional additional coffee totals range
-            # Covers: 3077-3080 (3077 is combined with 3000 for total coffee)
-            if not await self.get_statistics(3077, 4):
-                return
-            await asyncio.sleep(0.3)
+    def _statistics_range_timed_out(self, start_index: int) -> None:
+        """Count a timeout and pause the range once it keeps failing.
+
+        The pause starts at STATISTICS_RANGE_BACKOFF and doubles with each
+        further failure, up to STATISTICS_RANGE_MAX_BACKOFF. It is not
+        permanent, and waking the machine clears it. Missing replies are
+        common in standby, so there they are logged at debug level only.
+        """
+        failures = self._range_failures.get(start_index, 0) + 1
+        self._range_failures[start_index] = failures
+        if failures < STATISTICS_RANGE_MAX_FAILURES:
+            _LOGGER.debug(
+                "No reply to statistics from parameter %d (%d in a row)",
+                start_index,
+                failures,
+            )
+            return
+
+        pause = min(
+            STATISTICS_RANGE_BACKOFF
+            * (2 ** (failures - STATISTICS_RANGE_MAX_FAILURES)),
+            STATISTICS_RANGE_MAX_BACKOFF,
+        )
+        self._range_paused_until[start_index] = time.monotonic() + pause
+        _LOGGER.log(
+            logging.WARNING
+            if failures == STATISTICS_RANGE_MAX_FAILURES
+            and self.switches.is_on
+            else logging.DEBUG,
+            "%s (%s) did not answer statistics from parameter %d %d times "
+            "in a row; not asking for them again for %d minutes",
+            self.name or DEFAULT_DEVICE_NAME,
+            self.mac,
+            start_index,
+            failures,
+            pause // 60,
+        )
 
     async def get_statistics(self, start_index: int, count: int) -> bool:
         """Get statistics from the machine"""
@@ -1491,4 +1604,4 @@ class DelongiPrimadonna:
         message[5] = start_index & 0xFF
         message[6] = count
 
-        return await self.send_command(message)
+        return await self.send_command(message, quiet_timeout=True)

@@ -235,5 +235,16 @@
         "espresso2": "Espresso 2"
       }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Statistik-Intervall",
+        "description": "Sekunden zwischen zwei Abfragen der Zähler (Getränke, Wasser, Wartung). Sie ändern sich nur bei Benutzung der Maschine, 15 Minuten reichen daher.",
+        "data": {
+          "statistics_interval": "Statistik-Intervall"
+        }
+      }
+    }
   }
 }
