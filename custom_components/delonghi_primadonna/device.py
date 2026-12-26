@@ -11,9 +11,11 @@ import logging
 import time
 import uuid
 from binascii import crc_hqx, hexlify
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntFlag
+from itertools import islice
 
 from bleak.exc import BleakDBusError, BleakError
 from bleak_retry_connector import (BleakClientWithServiceCache,
@@ -76,6 +78,21 @@ START_BYTE = 0xD0
 # Seconds without a notification after which a partly received frame is
 # given up. The chunks of one frame arrive within a fraction of a second.
 CHUNK_GAP_TIMEOUT = 2.0
+# Most ways to place equal chunks that are tried for one frame. A frame has
+# at most 13 chunks of 20 bytes, which gives fewer than this.
+MAX_CHUNK_PLACEMENTS = 1000
+
+
+def _distribute(total: int, limits: list[int]) -> Iterator[tuple[int, ...]]:
+    """Yield every way to split a total into parts within the limits."""
+    if not limits:
+        if not total:
+            yield ()
+        return
+    rest = sum(limits[1:])
+    for part in range(max(0, total - rest), min(total, limits[0]) + 1):
+        for parts in _distribute(total - part, limits[1:]):
+            yield (part, *parts)
 
 
 @dataclass
@@ -854,35 +871,43 @@ class DelongiPrimadonna:
             del self._rx_runs[0]
             size -= chunk_size
 
-    def _restore_equal_chunks(self, msg_len: int) -> bytes | None:
-        """Complete a frame that rightly holds equal chunks in a row.
+    def _complete_frame(self, first_run: int) -> bytes | None:
+        """Return the frame that starts with this chunk and ends just now.
 
         A chunk received several times is either repeated by the stack or
         part of the frame more than once. The frame length says how many
-        bytes are missing, and the CRC which of the chunks supply them.
+        chunks are missing, and the CRC which of the equal ones they are.
         """
+        start = sum(size for size, _ in self._rx_runs[:first_run])
+        received = bytes(self._rx_buffer[start:])
+        if len(received) < 2 or received[0] != START_BYTE:
+            return None
+        missing = received[1] + 1 - len(received)
+        if missing < 0:
+            return None
+        if not missing:
+            return received if self._has_valid_crc(received) else None
 
-        def candidates(runs, start, missing):
-            if not runs:
-                if not missing:
-                    yield b""
-                return
-            if missing > sum(size * (count - 1) for size, count in runs):
-                return
-            size, count = runs[0]
-            chunk = bytes(self._rx_buffer[start:start + size])
-            for extra in range(min(count - 1, missing // size) + 1):
-                for rest in candidates(
-                    runs[1:], start + size, missing - extra * size
-                ):
-                    yield chunk * (extra + 1) + rest
-
-        # The first chunk holds the frame header and occurs only once.
-        head = self._rx_runs[0][0]
-        for rest in candidates(
-            self._rx_runs[1:], head, msg_len - len(self._rx_buffer)
+        # All chunks of a frame have the same size, only the last may be
+        # shorter. The first holds the header and occurs only once.
+        size = self._rx_runs[first_run][0]
+        runs = self._rx_runs[first_run + 1:]
+        if (
+            missing % size
+            or any(run[0] != size for run in runs[:-1])
+            or (runs and runs[-1][0] > size)
         ):
-            packet = bytes(self._rx_buffer[:head]) + rest
+            return None
+        spare = [
+            count - 1 if run_size == size else 0 for run_size, count in runs
+        ]
+        for extra in islice(
+            _distribute(missing // size, spare), MAX_CHUNK_PLACEMENTS
+        ):
+            packet = received[:size] + b"".join(
+                received[index * size:(index + 1) * size] * (count + 1)
+                for index, count in enumerate(extra, 1)
+            )
             if self._has_valid_crc(packet):
                 return packet
         return None
@@ -899,10 +924,14 @@ class DelongiPrimadonna:
 
             msg_len = self._rx_buffer[1] + 1
             if len(self._rx_buffer) < msg_len:
-                packet = self._restore_equal_chunks(msg_len)
-                if packet is not None:
-                    self._drop_received(len(self._rx_buffer))
-                return packet
+                # A later chunk may start a complete newer frame, if the
+                # rest of the first one was lost.
+                for first_run in range(len(self._rx_runs)):
+                    packet = self._complete_frame(first_run)
+                    if packet is not None:
+                        self._drop_received(len(self._rx_buffer))
+                        return packet
+                return None
 
             packet = bytes(self._rx_buffer[:msg_len])
             if self._has_valid_crc(packet):
