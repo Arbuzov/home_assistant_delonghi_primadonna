@@ -58,13 +58,13 @@ class SettingsBackedSwitch:
     """Shared refresh for the switches carried by the settings parameter.
 
     All of them are answered by one read of parameter 0x3f, so the request is
-    issued once here and throttled in the device rather than per entity.
+    issued once here and scheduled in the background by the device.
     """
 
     async def async_update(self) -> None:
-        """Refresh the settings parameter from the device."""
+        """Schedule a refresh of the settings parameter."""
         if self.device.connected:
-            await self.device.update_switches()
+            self.device.schedule_switches_update()
 
 
 class DelongiPrimadonnaCupLightSwitch(

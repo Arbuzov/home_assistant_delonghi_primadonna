@@ -51,6 +51,8 @@ STATUS_UPDATE_INTERVAL = 25
 # Longest a status request may take before it is abandoned, so a BLE call
 # that never returns cannot block every later poll.
 STATUS_UPDATE_TIMEOUT = 20
+# Seconds between two settings switch reads (0x95 / parameter 0x3f).
+SWITCHES_UPDATE_INTERVAL = 30
 
 
 class DeviceNotVisible(BleakError):
@@ -370,7 +372,11 @@ class DelongiPrimadonna:
         self._last_stats_request = 0.0
         self._stats_lock = asyncio.Lock()
         self._switches_raw: int | None = None
-        self._last_switches_request = 0.0
+        self._last_switches_request: float | None = None
+        self._switches_task: asyncio.Task | None = None
+        # None until the first monitor frame (0x75/0x70) reports the state
+        self._in_standby: bool | None = None
+        self._stats_polled_in_standby = False
         self._statistics_task: asyncio.Task | None = None
         self._status_task: asyncio.Task | None = None
         self._last_status_request: float | None = None
@@ -448,6 +454,9 @@ class DelongiPrimadonna:
 
     def schedule_statistics_update(self) -> None:
         """Schedule a statistics update when needed."""
+        if self._in_standby and self._stats_polled_in_standby:
+            return
+
         task = self._statistics_task
         if task is not None and not task.done():
             return
@@ -527,6 +536,53 @@ class DelongiPrimadonna:
         """Cancel and wait for a pending statistics update."""
         task = self._statistics_task
         self._statistics_task = None
+
+        if task is None or task.done():
+            return
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    def schedule_switches_update(self) -> None:
+        """Schedule a settings switch read (0x95) when needed.
+
+        Only while a monitor frame has confirmed the machine is awake.
+        """
+        if self._in_standby is not False:
+            return
+
+        task = self._switches_task
+        if task is not None and not task.done():
+            return
+
+        if (
+            self._last_switches_request is not None
+            and time.monotonic() - self._last_switches_request
+            < SWITCHES_UPDATE_INTERVAL
+        ):
+            return
+
+        self._switches_task = self._hass.async_create_background_task(
+            self._run_switches_update(),
+            "delonghi switches update",
+        )
+
+    async def _run_switches_update(self) -> None:
+        """Run a managed switches update."""
+        try:
+            await self.update_switches()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.exception("Switches update failed")
+
+    async def cancel_switches_update(self) -> None:
+        """Cancel and wait for a pending switches update."""
+        task = self._switches_task
+        self._switches_task = None
 
         if task is None or task.done():
             return
@@ -672,9 +728,19 @@ class DelongiPrimadonna:
         _LOGGER.debug('Settings parameter 0x3f = 0x%02x', raw)
 
     async def update_switches(self) -> None:
-        """Request the settings parameter with throttling."""
+        """Request the settings parameter with throttling.
+
+        Skipped until a monitor frame confirms the machine is awake, so
+        standby (or a not yet known state) keeps the last known values.
+        """
+        if self._in_standby is not False:
+            return
         current_time = time.monotonic()
-        if current_time - self._last_switches_request < 30:
+        if (
+            self._last_switches_request is not None
+            and current_time - self._last_switches_request
+            < SWITCHES_UPDATE_INTERVAL
+        ):
             return
         self._last_switches_request = current_time
         await self.send_command(BYTES_LOAD_SWITCHES.copy())
@@ -861,6 +927,11 @@ class DelongiPrimadonna:
         # Start counting afresh once it wakes up.
         if self.switches.is_on and not was_on:
             self._profile_requests = 0
+        if monitor_data.status > 0:
+            self._in_standby = False
+            self._stats_polled_in_standby = False
+        else:
+            self._in_standby = True
 
         # Dispensing: steam (5), milk preparation (10) and hot water (11)
         # are their own states; 7 covers both idle and dispensing, and the
@@ -1044,20 +1115,24 @@ class DelongiPrimadonna:
                 self.connected = True
             except BleakDBusError as error:
                 self.connected = False
+                await self._drop_client()
                 _LOGGER.warning('BleakDBusError: %s', error)
             except BleakError as error:
                 self.connected = False
+                await self._drop_client()
                 _LOGGER.log(
                     logging.DEBUG
                     if isinstance(error, DeviceNotVisible)
                     else logging.WARNING,
                     'BleakError: %s', error
                 )
-            except asyncio.exceptions.TimeoutError as error:
+            except (asyncio.TimeoutError, TimeoutError) as error:
                 self.connected = False
+                await self._drop_client()
                 _LOGGER.info('TimeoutError: %s at device connection', error)
             except asyncio.CancelledError:
                 self.connected = False
+                await self._drop_client()
                 raise
 
         # Standby does not answer, so one request is enough there. Awake, a
@@ -1183,11 +1258,18 @@ class DelongiPrimadonna:
                                 )
                         except BaseException as error:
                             if (len(data) > step
-                                    and not isinstance(error, BleakError)):
+                                    and not isinstance(
+                                        error,
+                                        (
+                                            BleakError,
+                                            asyncio.TimeoutError,
+                                            TimeoutError,
+                                        ),
+                                    )):
                                 # Stopped partway through a frame: drop the
                                 # connection, or the machine would take the
                                 # next command as the rest of this one.
-                                # (BleakError disconnects below anyway.)
+                                # (Handled errors disconnect below anyway.)
                                 self.connected = False
                                 await self._drop_client()
                             raise
@@ -1209,17 +1291,31 @@ class DelongiPrimadonna:
                         self._expected_statistics_start = None
 
                     return response_received
-                except BleakError as error:
+                except (
+                    BleakError,
+                    asyncio.TimeoutError,
+                    TimeoutError,
+                ) as error:
                     self.connected = False
                     last_error = error
-                    _LOGGER.log(
-                        logging.DEBUG
-                        if isinstance(error, DeviceNotVisible)
-                        else logging.WARNING,
-                        'BleakError: %s (attempt %d)',
-                        error,
-                        attempt + 1
-                    )
+                    if isinstance(error, BleakError):
+                        level = (
+                            logging.DEBUG
+                            if isinstance(error, DeviceNotVisible)
+                            else logging.WARNING
+                        )
+                        _LOGGER.log(
+                            level,
+                            'BleakError: %s (attempt %d)',
+                            error,
+                            attempt + 1,
+                        )
+                    else:
+                        _LOGGER.warning(
+                            'BLE timeout: %s (attempt %d)',
+                            error,
+                            attempt + 1,
+                        )
                     await self._drop_client()
                     if written and _is_beverage_start(message_to_send):
                         # The machine may already have the whole frame, and a
@@ -1246,15 +1342,16 @@ class DelongiPrimadonna:
 
     async def _drop_client(self) -> None:
         """Disconnect and forget the BLE client."""
-        if self._client is not None:
+        client = self._client
+        self._client = None
+        if client is not None:
             try:
                 await asyncio.wait_for(
-                    self._client.disconnect(),
+                    client.disconnect(),
                     timeout=5,
                 )
             except Exception:  # noqa: BLE001
                 pass
-        self._client = None
 
     async def _parse_statistics(self, data: bytes) -> None:
         """Parse statistics response"""
@@ -1312,6 +1409,9 @@ class DelongiPrimadonna:
             return
 
         async with self._stats_lock:
+            if self._in_standby and self._stats_polled_in_standby:
+                return
+
             current_time = time.monotonic()
             # Attempt statistics polling at most once every 60 seconds,
             # including failed attempts, to avoid repeated BLE retries.
@@ -1319,6 +1419,8 @@ class DelongiPrimadonna:
                 return
 
             self._last_stats_request = current_time
+            if self._in_standby:
+                self._stats_polled_in_standby = True
             # Start sparse statistics sequence at parameter 100
             if not await self.get_statistics(100, 10):
                 return
