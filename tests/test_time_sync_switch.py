@@ -1,10 +1,12 @@
 """Regressions for the time sync switch."""
 
 import asyncio
+import datetime
 import os
 import sys
 import time
 from binascii import crc_hqx
+from types import SimpleNamespace
 
 sys.path.append(
     os.path.abspath(
@@ -17,6 +19,7 @@ sys.path.append(
 )
 
 import delonghi_primadonna.device as device_module  # noqa: E402
+import delonghi_primadonna.switch as switch_module  # noqa: E402
 from delonghi_primadonna.device import DelongiPrimadonna  # noqa: E402
 from delonghi_primadonna.switch import \
     DelongiPrimadonnaTimeSyncSwitch  # noqa: E402
@@ -234,6 +237,7 @@ class FakeClient:
     async def write_gatt_char(self, _characteristic, message):
         assert message[2] == 0xE2
         self.clock_commands += 1
+        self.clock_set_to = tuple(message[4:6])
         for frame in self.replies:
             asyncio.get_running_loop().call_soon(
                 asyncio.ensure_future,
@@ -330,6 +334,93 @@ async def test_overlapping_syncs_share_one_attempt_and_one_deadline():
     assert len(device.clock_sets) == 1, "retried on the very next poll"
 
 
+async def test_disabled_or_removed_sync_is_not_written():
+    """A sync waiting for the BLE lock must not outlive its switch.
+
+    It used to write the clock once the lock was free, although the user
+    had turned the sync off or the config entry was unloaded.
+    """
+    for started in (True, False):
+        for method in ("async_turn_off", "async_will_remove_from_hass"):
+            switch, device, hass = make_connected_switch()
+            device.is_awake = True
+            device._client.replies = [CLOCK_REPLY]
+
+            async with device._lock:
+                await switch.async_turn_on()
+                if started:
+                    await asyncio.sleep(0)
+                await asyncio.wait_for(getattr(switch, method)(), timeout=1)
+
+            await asyncio.gather(*hass.tasks, return_exceptions=True)
+            case = f"{method}, task started: {started}"
+            assert device._client.clock_commands == 0, case
+            assert not device._lock.locked(), case
+
+
+async def test_reply_from_before_the_write_does_not_confirm():
+    """Only a reply to this write proves that the clock was set.
+
+    A clock reply that came in while the sync waited for the BLE lock
+    counted, and the next sync was a day away.
+    """
+    original = device_module.CLOCK_REPLY_TIMEOUT
+    device_module.CLOCK_REPLY_TIMEOUT = 0.05
+    try:
+        switch, device, hass = make_connected_switch()
+        device.is_awake = True
+        device._client.replies = [status_frame(7)]
+
+        async with device._lock:
+            await switch.async_update()
+            await asyncio.sleep(0)
+            await device._process_raw_data(None, CLOCK_REPLY)
+
+        await asyncio.gather(*hass.tasks)
+        assert device._client.clock_commands == 1
+        waits = device.next_time_sync - time.monotonic()
+        assert 3500 < waits < 3700, waits
+    finally:
+        device_module.CLOCK_REPLY_TIMEOUT = original
+
+
+async def test_queued_sync_is_checked_again_at_the_write():
+    """What held when the sync was queued can be over at the write.
+
+    The machine may have gone to standby, where it does not answer; the
+    sync then stays due for the next wake-up. And the time taken when it
+    was queued would set the clock late by the wait.
+    """
+    now = datetime.datetime(2026, 1, 1, 6, 58)
+    switch_module.datetime = SimpleNamespace(
+        datetime=SimpleNamespace(now=lambda: now)
+    )
+    try:
+        switch, device, hass = make_connected_switch()
+        client = device._client
+        client.replies = [CLOCK_REPLY]
+
+        for flag in ("is_awake", "sync_time"):
+            device.is_awake = device.sync_time = True
+            async with device._lock:
+                await switch.async_update()
+                await asyncio.sleep(0)
+                setattr(device, flag, False)
+            await asyncio.gather(*hass.tasks)
+            assert client.clock_commands == 0, f"written without {flag}"
+
+        device.is_awake = device.sync_time = True
+        async with device._lock:
+            await switch.async_update()
+            await asyncio.sleep(0)
+            now = datetime.datetime(2026, 1, 1, 7, 1)
+        await asyncio.gather(*hass.tasks)
+        assert client.clock_commands == 1, "the withdrawn sync was lost"
+        assert client.clock_set_to == (7, 1), "set to the time of queueing"
+    finally:
+        switch_module.datetime = datetime
+
+
 async def run_tests():
     await test_turn_on_enables_synchronisation()
     await test_turn_off_disables_synchronisation()
@@ -344,6 +435,9 @@ async def run_tests():
     await test_sync_stays_pending_through_shutdown()
     await test_only_the_clock_reply_confirms_the_sync()
     await test_overlapping_syncs_share_one_attempt_and_one_deadline()
+    await test_disabled_or_removed_sync_is_not_written()
+    await test_reply_from_before_the_write_does_not_confirm()
+    await test_queued_sync_is_checked_again_at_the_write()
     print("[SUCCESS] Time sync switch verified.")
 
 

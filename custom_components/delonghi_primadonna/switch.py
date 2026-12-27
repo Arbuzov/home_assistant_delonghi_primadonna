@@ -1,5 +1,6 @@
 """Switch entities for Delonghi Primadonna."""
 
+import asyncio
 import datetime
 import time
 from typing import Any
@@ -219,6 +220,10 @@ class DelongiPrimadonnaTimeSyncSwitch(
         if (last_state := await self.async_get_last_state()) is not None:
             self.device.sync_time = last_state.state == 'on'
 
+    async def async_will_remove_from_hass(self) -> None:
+        await self._cancel_sync()
+        await super().async_will_remove_from_hass()
+
     @property
     def is_on(self) -> bool:
         """Return whether time synchronization is enabled."""
@@ -251,13 +256,39 @@ class DelongiPrimadonnaTimeSyncSwitch(
         self._sync_task = self.hass.async_create_task(self._sync_clock())
 
     async def _sync_clock(self) -> None:
-        """Set the clock; if it was not confirmed, try again in an hour."""
-        wait = 3600
+        """Set the clock; if it was not confirmed, try again in an hour.
+
+        A sync that was withdrawn or cancelled stays due.
+        """
+        confirmed = None
         try:
-            if await self.device.set_time(datetime.datetime.now()):
-                wait = 24 * 3600
+            confirmed = await self.device.set_time(self._time_to_set)
+        except Exception:
+            confirmed = False
+            raise
         finally:
-            self.device.next_time_sync = time.monotonic() + wait
+            if confirmed is not None:
+                wait = 24 * 3600 if confirmed else 3600
+                self.device.next_time_sync = time.monotonic() + wait
+
+    def _time_to_set(self) -> datetime.datetime | None:
+        """Return the current time, or None if the sync must not go out."""
+        if not self.device.sync_time or not self.device.is_awake:
+            return None
+        return datetime.datetime.now()
+
+    async def _cancel_sync(self) -> None:
+        """Cancel and wait for the sync in flight."""
+        task = self._sync_task
+        self._sync_task = None
+
+        if task is None or task.done():
+            return
+
+        task.cancel()
+        # Unlike awaiting the task, this keeps its CancelledError apart
+        # from a cancellation of the caller.
+        await asyncio.wait([task])
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable time sync and set the clock now, or once awake."""
@@ -268,6 +299,7 @@ class DelongiPrimadonnaTimeSyncSwitch(
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable time synchronization."""
         self.device.sync_time = False
+        await self._cancel_sync()
 
 
 class DelongiPrimadonnaPowerSwitch(DelonghiDeviceEntity, ToggleEntity):

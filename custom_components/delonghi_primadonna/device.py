@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from binascii import crc_hqx, hexlify
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntFlag
@@ -986,19 +987,34 @@ class DelongiPrimadonna:
                 self.active_profile_id = 1
             self._profiles_loaded = True
 
-    async def set_time(self, dt: datetime) -> bool:
-        """Set device clock from provided datetime.
+    async def set_time(
+        self, get_time: Callable[[], datetime | None]
+    ) -> bool | None:
+        """Set device clock to what get_time returns right before the write.
 
-        Returns whether the machine answered the clock command. Any frame
-        ends the wait in send_command, so a status notification can get
-        there first; the clock reply then has a moment to follow.
+        The command can wait for the lock for a while. get_time is asked
+        once it is its turn, and None withdraws the command.
+
+        Returns whether the machine answered the clock command, or None if
+        it was withdrawn. Any frame ends the wait in send_command, so a
+        status notification can get there first; the clock reply then has a
+        moment to follow.
         """
-        packet = BYTES_TIME_COMMAND.copy()
-        packet[4] = dt.hour & 0xFF
-        packet[5] = dt.minute & 0xFF
-        self._clock_reply.clear()
-        if not await self.send_command(packet):
-            return False
+        def fill_in(packet) -> bool:
+            dt = get_time()
+            if dt is None:
+                return False
+            packet[4] = dt.hour & 0xFF
+            packet[5] = dt.minute & 0xFF
+            # A reply from before this write must not confirm it.
+            self._clock_reply.clear()
+            return True
+
+        answered = await self.send_command(
+            BYTES_TIME_COMMAND, before_write=fill_in
+        )
+        if not answered:
+            return answered
         try:
             await asyncio.wait_for(
                 self._clock_reply.wait(), timeout=CLOCK_REPLY_TIMEOUT
@@ -1049,7 +1065,9 @@ class DelongiPrimadonna:
         message = [int(x, 16) for x in command.split(' ')]
         await self.send_command(message)
 
-    async def send_command(self, message, retries=3) -> bool:
+    async def send_command(
+        self, message, retries=3, before_write=None
+    ) -> bool | None:
         """Send a command and report whether a reply arrived.
 
         Correlation is only exact for statistics (0xA2), which are matched
@@ -1059,6 +1077,10 @@ class DelongiPrimadonna:
         only meaningful for 0xA2; ``get_statistics`` is its sole consumer.
         Do not treat True as an acknowledgement for other commands without
         adding per-answer-id correlation first (see PR #255).
+
+        before_write is called with the message under the lock, right
+        before each write. It can still change the message, or return False
+        to withdraw it; the result is then None.
         """
         async with self._lock:
             message_to_send = copy.deepcopy(message)
@@ -1066,6 +1088,8 @@ class DelongiPrimadonna:
             for attempt in range(retries):
                 try:
                     await self._connect()
+                    if before_write and not before_write(message_to_send):
+                        return None
                     crc = crc_hqx(bytearray(message_to_send[:-2]), 0x1D0F)
                     crc_bytes = crc.to_bytes(2, byteorder='big')
                     message_to_send[-2] = crc_bytes[0]
