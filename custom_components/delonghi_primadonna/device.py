@@ -486,6 +486,8 @@ class DelongiPrimadonna:
         self.checksum_mode: str | None = None
         self._checksum_event: asyncio.Event | None = None
         self._last_probe = 0.0
+        # The last probe was cancelled: the next connection skips it once
+        self._probe_cancelled = False
         # The frame as received, while _handle_data runs on its CRC-16
         # layout copy (one-byte checksum machines)
         self._wire_packet: bytes | None = None
@@ -746,12 +748,18 @@ class DelongiPrimadonna:
                 if self.checksum_mode is None:
                     await self._detect_checksum(client)
             except asyncio.CancelledError:
+                if self.connected and client.is_connected:
+                    # Only the checksum probe was cut short, and that is
+                    # one whole write: the connection is good, so keep it
+                    # for the next command
+                    raise
                 try:
                     await asyncio.wait_for(client.disconnect(), timeout=5)
                 except Exception:  # noqa: BLE001
                     pass
                 finally:
                     self._client = None
+                    self.connected = False
                 raise
             except Exception:
                 try:
@@ -785,7 +793,14 @@ class DelongiPrimadonna:
         set by _process_raw_data when a valid reply arrives; without one it
         stays unknown, commands keep going out as CRC-16 and the probe is
         repeated on the next connection.
+
+        A probe that was cancelled is not repeated straight away: a caller
+        with a deadline shorter than the probe would never get past it to
+        its own command.
         """
+        if self._probe_cancelled:
+            self._probe_cancelled = False
+            return
         event = self._checksum_event = asyncio.Event()
         self._last_probe = time.monotonic()
 
@@ -805,6 +820,9 @@ class DelongiPrimadonna:
             )
         except BleakError as error:
             _LOGGER.debug('Checksum probe failed: %s', error)
+        except asyncio.CancelledError:
+            self._probe_cancelled = True
+            raise
         finally:
             self._checksum_event = None
 
@@ -816,6 +834,10 @@ class DelongiPrimadonna:
                 self.mac,
                 'one-byte' if mode == CHECKSUM_XOR else 'CRC-16',
             )
+            if mode == CHECKSUM_XOR:
+                # Names asked for until now went out as CRC-16, which the
+                # machine ignored
+                self._profiles_loaded = False
         self.checksum_mode = mode
         if self._checksum_event is not None:
             self._checksum_event.set()
@@ -933,8 +955,8 @@ class DelongiPrimadonna:
         that one only: some frames pass both checks (a CRC-16 frame passes
         the one-byte check one time in 256), and switching modes on one of
         them would stop the machine's own frames from being read. Before
-        that, CRC-16 is taken from any valid frame, and the one-byte mode
-        only from the reply to the probe (is_xor_status_reply).
+        that, a valid CRC-16 frame is read as one, and a one-byte frame
+        only as the reply to the probe (is_xor_status_reply).
         """
         if self.checksum_mode == CHECKSUM_XOR:
             return CHECKSUM_XOR if has_valid_xor_checksum(packet) else None
@@ -980,7 +1002,12 @@ class DelongiPrimadonna:
                 )
                 del self._rx_buffer[0]
                 continue
-            self._set_checksum_mode(mode)
+            if not (
+                self._has_valid_crc(packet) and has_valid_xor_checksum(packet)
+            ):
+                # A frame that passes both checks is read, but proves
+                # neither: the next one that passes only one settles it
+                self._set_checksum_mode(mode)
             if mode == CHECKSUM_XOR:
                 self._wire_packet = packet
                 packet = to_crc16_frame(packet)
@@ -1339,6 +1366,7 @@ class DelongiPrimadonna:
                 _LOGGER.info('TimeoutError: %s at device connection', error)
             except asyncio.CancelledError:
                 self.connected = False
+                await self._drop_client()
                 raise
 
         if (
@@ -1365,18 +1393,19 @@ class DelongiPrimadonna:
         reply went missing, so ask three profiles at a time, as Coffee
         Link does on those machines.
         """
-        step = (
-            3 if self.checksum_mode == CHECKSUM_XOR else self._n_profiles
-        )
+        split = self.checksum_mode == CHECKSUM_XOR
+        step = 3 if split else self._n_profiles
         for first in range(1, self._n_profiles + 1, step):
             command = BYTES_LOAD_PROFILES.copy()
             command[4] = first
             command[5] = min(first + step - 1, self._n_profiles)
             self._profile_request_start = first
             self._profile_request_end = command[5]
-            if step == self._n_profiles:
+            if not split:
                 await self.send_command(command)
-                continue
+                # If the machine only now turned out to use the one-byte
+                # checksum, ask again its way
+                return self.checksum_mode != CHECKSUM_XOR
             # The reply does not say which profiles it holds, and any
             # status frame ends send_command's wait: hold the next request
             # until this one is answered.

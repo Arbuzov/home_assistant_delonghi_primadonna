@@ -31,8 +31,8 @@ from delonghi_primadonna.const import (  # noqa: E402
     MACHINE_STATUS, STATISTIC_COFFEE_WITH_MILK, STATISTIC_MILK_CLEANING,
     XOR_STATUS_PROBE)
 from delonghi_primadonna.device import (  # noqa: E402
-    DelongiPrimadonna, has_valid_xor_checksum, to_crc16_frame, to_xor_frame,
-    xor_checksum)
+    DelongiPrimadonna, has_valid_xor_checksum, sign_crc16, to_crc16_frame,
+    to_xor_frame, xor_checksum)
 from delonghi_primadonna.machine_switch import MachineSwitch  # noqa: E402
 # isort: on
 
@@ -808,3 +808,223 @@ async def test_clock_is_left_alone_on_one_byte_machines(monkeypatch):
     await device.set_time(datetime(2026, 12, 11, 23, 1, 18))
 
     assert client.writes == []
+
+
+# The reviewer's synthetic status frame: valid under both checksums
+AMBIGUOUS_STATUS = bytes.fromhex(
+    "d0 1a 75 0f 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 07 00 03 c9"
+    " 00 00 00 2c")
+# An ECAM 650.75.MS answering Coffee Link's status poll (issue #298), in
+# the three pieces it arrived in
+STATUS_650_75 = [
+    bytes.fromhex("d0"),
+    bytes.fromhex("1a 75 0f 00 00 00 00 00 05 00 00 00 00 00 00 00 00 98 07"
+                  " 00"),
+    bytes.fromhex("77 39 00 23 00 12"),
+]
+
+
+async def test_ambiguous_first_reply_leaves_detection_undecided():
+    assert has_valid_xor_checksum(AMBIGUOUS_STATUS)
+    assert DelongiPrimadonna._has_valid_crc(AMBIGUOUS_STATUS)
+    device = probing(make_device())
+
+    await feed(device, [AMBIGUOUS_STATUS])
+
+    assert device.checksum_mode is None
+    assert not device._checksum_event.is_set()
+    # Its bytes mean the same in both layouts, so it is still read
+    assert device.status == MACHINE_STATUS[7]
+
+    # The next one-byte status settles it, and the polls follow
+    await feed(device, STATUS_650_75)
+    assert device.checksum_mode == CHECKSUM_XOR
+    assert device._checksum_event.is_set()
+    assert device._to_wire(DEBUG) == APP_STATUS
+
+
+async def test_ambiguous_first_reply_can_still_turn_out_crc16():
+    device = probing(make_device())
+
+    await feed(device, [AMBIGUOUS_STATUS])
+    assert device.checksum_mode is None
+
+    crc16_only = to_crc16_frame(b"".join(SWITCHES_REPLY))
+    assert not has_valid_xor_checksum(crc16_only)
+    await feed(device, [crc16_only])
+    assert device.checksum_mode == CHECKSUM_CRC16
+
+
+class SilentClient(RecordingClient):
+    """Takes every write and answers none, like a CRC-16 machine probed."""
+
+    def __init__(self):
+        super().__init__()
+        self.is_connected = True
+        self.disconnect_calls = 0
+
+    async def start_notify(self, _characteristic, _callback):
+        pass
+
+    async def disconnect(self):
+        self.disconnect_calls += 1
+        self.is_connected = False
+
+
+def connecting_device(monkeypatch):
+    """A device whose cold connections get a new SilentClient each."""
+    clients = []
+
+    async def establish(*_args, **_kwargs):
+        clients.append(SilentClient())
+        return clients[-1]
+
+    monkeypatch.setattr(
+        "delonghi_primadonna.device.bluetooth.async_ble_device_from_address",
+        lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        "delonghi_primadonna.device.establish_connection", establish)
+    return make_device(), clients
+
+
+async def bounded(coroutine):
+    """Run with a deadline shorter than the probe's own timeout."""
+    try:
+        await asyncio.wait_for(coroutine, 0.05)
+    except asyncio.TimeoutError:
+        pass
+
+
+def is_consistent(device):
+    """Whether the connection flag says what the client does."""
+    return device.connected == (
+        device._client is not None and device._client.is_connected)
+
+
+async def test_command_after_a_cancelled_probe_reaches_its_write(
+        monkeypatch):
+    device, clients = connecting_device(monkeypatch)
+
+    await bounded(device.send_command(BYTES_LOAD_SWITCHES))
+
+    assert clients[0].writes == [bytes(XOR_STATUS_PROBE)]
+    assert is_consistent(device)
+    assert device._checksum_event is None
+    assert device._connecting is False
+
+    await bounded(device.send_command(BYTES_LOAD_SWITCHES))
+
+    written = [w for client in clients for w in client.writes]
+    assert written == [
+        bytes(XOR_STATUS_PROBE), bytes(sign_crc16(BYTES_LOAD_SWITCHES))]
+    assert is_consistent(device)
+
+
+async def test_command_reaches_its_write_after_a_reconnect_too(monkeypatch):
+    # The link went away between the two commands
+    device, clients = connecting_device(monkeypatch)
+    await bounded(device.send_command(BYTES_LOAD_SWITCHES))
+    clients[0].is_connected = False
+
+    await bounded(device.send_command(BYTES_LOAD_SWITCHES))
+
+    assert len(clients) == 2
+    assert clients[1].writes == [bytes(sign_crc16(BYTES_LOAD_SWITCHES))]
+
+    # Skipped once only: the checksum is still unknown, so ask again
+    clients[1].is_connected = False
+    await bounded(device.send_command(BYTES_LOAD_SWITCHES))
+    assert clients[2].writes == [bytes(XOR_STATUS_PROBE)]
+
+
+async def test_reprobe_cancelled_on_a_live_connection_is_not_repeated(
+        monkeypatch):
+    # Commands further apart than the reprobe interval, each one bounded
+    monkeypatch.setattr(
+        "delonghi_primadonna.device.CHECKSUM_REPROBE_INTERVAL", -1)
+    device, clients = connecting_device(monkeypatch)
+    device._client = SilentClient()
+    device.connected = True
+
+    await bounded(device.send_command(BYTES_LOAD_SWITCHES))
+    await bounded(device.send_command(BYTES_LOAD_SWITCHES))
+
+    assert not clients
+    assert device._client.writes == [
+        bytes(XOR_STATUS_PROBE), bytes(sign_crc16(BYTES_LOAD_SWITCHES))]
+    assert is_consistent(device)
+
+
+async def test_probe_cancelled_as_the_link_drops_clears_the_client(
+        monkeypatch):
+    device, clients = connecting_device(monkeypatch)
+    task = asyncio.create_task(device.send_command(BYTES_LOAD_SWITCHES))
+    while not (clients and clients[0].writes):
+        await asyncio.sleep(0)
+    clients[0].is_connected = False
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert device._client is None
+    assert device.connected is False
+
+
+async def test_status_update_cancelled_during_the_probe_is_consistent(
+        monkeypatch):
+    device, clients = connecting_device(monkeypatch)
+
+    await bounded(device.get_device_name())
+
+    assert clients[0].writes == [bytes(XOR_STATUS_PROBE)]
+    assert is_consistent(device)
+
+
+async def test_three_profiles_wait_for_their_reply_too(monkeypatch):
+    # They fit in one batch, which must not make it an unawaited one
+    device, client = answering_device(monkeypatch, [PROFILES_1_3])
+    device._n_profiles = 3
+
+    assert await device._load_profile_names() is True
+
+    assert client.writes == [unhexlify("0d06a4f0010308")]
+    assert device._profiles[1] == "JR"
+    assert device._profiles[2] == "KR"
+
+
+async def test_three_profiles_unanswered_are_asked_again(monkeypatch):
+    device, client = answering_device(monkeypatch, [None, PROFILES_1_3])
+    device._n_profiles = 3
+
+    assert await device._load_profile_names() is False
+    assert await device._load_profile_names() is True
+
+    assert len(client.writes) == 2
+    assert device._profiles[1] == "JR"
+
+
+async def test_profiles_are_asked_again_when_the_mode_shows_up_late(
+        monkeypatch):
+    # One request for all, during which the machine turns out to use the
+    # one-byte checksum: its names were not waited for
+    device = make_device()
+    device._n_profiles = 6
+
+    async def send_command(_command):
+        device.checksum_mode = CHECKSUM_XOR
+        return True
+
+    device.send_command = send_command
+
+    assert await device._load_profile_names() is False
+
+
+async def test_profiles_are_asked_again_once_the_mode_is_found():
+    # Asked for as CRC-16 while the checksum was unknown, which a one-byte
+    # machine never answers
+    device = probing(make_device())
+    device._profiles_loaded = True
+
+    await feed(device, STATUS_650_75)
+
+    assert device.checksum_mode == CHECKSUM_XOR
+    assert device._profiles_loaded is False
