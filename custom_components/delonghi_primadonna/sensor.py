@@ -140,6 +140,14 @@ class DelongiPrimadonnaStatusSensor(
     def native_value(self):
         return self.device.status
 
+    async def async_update(self) -> None:
+        """Ask the machine for its status.
+
+        The device tracker used to be the only entity doing this, and it is
+        disabled by default, so the status never refreshed (#287).
+        """
+        self.device.schedule_status_update()
+
     @property
     def entity_category(self, **kwargs: Any) -> None:
         """Return the category of the entity."""
@@ -150,6 +158,25 @@ class DelongiPrimadonnaStatusSensor(
         if self.device.status == 'ready':
             return 'mdi:thumb-up-outline'
         return 'mdi:alert-circle-outline'
+
+
+# Switches the user has to act on come first, so that an alert is not
+# hidden behind a switch that is set most of the time (motor_down).
+SWITCH_PRIORITY = (
+    MachineSwitch.WATER_TANK_ABSENT,
+    MachineSwitch.WATER_LEVEL_LOW,
+    MachineSwitch.COFFEE_WASTE_CONTAINER,
+    MachineSwitch.DOOR_OPENED,
+    MachineSwitch.PREGROUND_DOOR_OPENED,
+    MachineSwitch.CLEAN_KNOB,
+)
+
+
+def _switch_priority(switch: MachineSwitch) -> int:
+    """Sort key: alert switches first, then the parse order."""
+    if switch in SWITCH_PRIORITY:
+        return SWITCH_PRIORITY.index(switch)
+    return len(SWITCH_PRIORITY)
 
 
 class DelongiPrimadonnaSwitchesSensor(
@@ -175,9 +202,26 @@ class DelongiPrimadonnaSwitchesSensor(
 
     @property
     def native_value(self):
-        if not self.device.active_switches:
+        """Return the most relevant active switch.
+
+        An ENUM sensor can only report one of its options, so when several
+        switches are active at once the state is the highest-priority one
+        (alerts first) and the full list goes to the ``active_switches``
+        attribute.
+        """
+        active = self.device.active_switches
+        if not active:
             return 'none'
-        return ', '.join(s.value for s in self.device.active_switches)
+        return min(active, key=_switch_priority).value
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose every active switch."""
+        return {
+            'active_switches': [
+                s.value for s in self.device.active_switches
+            ],
+        }
 
     @property
     def entity_category(self, **kwargs: Any) -> None:
@@ -306,18 +350,17 @@ class DelongiPrimadonnaUtilitySensor(DelongiPrimadonnaStatisticsSensor):
     @property
     def native_value(self):
         """Return the current period usage."""
-        total_value = super().native_value
-        if total_value is None:
-            return None
-
+        total_value = self.device.statistics.get(self._param_id)
         current_period = self._current_period_id
+        if total_value is None:
+            if self._last_period_id == current_period:
+                return self._attr_native_value
+            return None
 
         # Initialize or reset if period changed or start value is missing
         if self._last_period_id != current_period or self._start_value is None:
             self._start_value = total_value
             self._last_period_id = current_period
-            # Trigger state save to persist start_value and last_period_id
-            self.async_write_ha_state()
             return 0
 
         return round(max(0, total_value - self._start_value), 2)
