@@ -5,6 +5,8 @@ import os
 import sys
 from binascii import crc_hqx
 
+import pytest
+
 sys.path.append(
     os.path.abspath(
         os.path.join(
@@ -94,6 +96,52 @@ class FakeHass:
         return asyncio.get_running_loop().create_task(coro)
 
 
+class FakeClient:
+    """A machine that answers the frames it is sent, through real writes.
+
+    ``answers`` maps a command id to the frame sent back, or to a function
+    of the request. Every command without one gets a status frame.
+    """
+
+    is_connected = True
+
+    def __init__(self, device, answers=None):
+        self.device = device
+        self.answers = answers or {}
+        self.writes = []
+        self.pending = bytearray()
+
+    async def write_gatt_char(self, _characteristic, message):
+        self.writes.append(bytes(message))
+        self.pending += message
+        if len(self.pending) < self.pending[1] + 1:
+            return
+        frame = bytes(self.pending)
+        self.pending.clear()
+        answer = self.answers.get(frame[2], STATUS)
+        if callable(answer):
+            answer = answer(frame)
+        if answer is not None:
+            await self.device._handle_data(None, answer)
+
+    async def disconnect(self):
+        self.is_connected = False
+
+
+# Machine ready, nothing being prepared.
+STATUS = with_crc([0xD0, 0x12, 0x75, 0x0F, 0x01, 0x01, 0x00, 0x00, 0x00,
+                   0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0, 0])
+
+
+def make_connected(config, answers=None):
+    device = DelongiPrimadonna(config, FakeHass())
+    device._event_trigger = no_event
+    device.recipe_read_timeout = 0.05
+    client = FakeClient(device, answers)
+    device._client = client
+    return device, client
+
+
 async def test_custom_start_uses_stored_quantities():
     device = DelongiPrimadonna(CONFIG, FakeHass())
     sent = []
@@ -101,6 +149,7 @@ async def test_custom_start_uses_stored_quantities():
     async def send_command(message, retries=3):
         sent.append(list(message))
         if message[2] == 0xA6:
+            device._armed_recipe_reads.add((message[4], message[5]))
             await device._handle_data(
                 None, recipe_answer(message[4], message[5], EXTRAPRESSO)
             )
@@ -176,6 +225,7 @@ async def test_supported_unknown_ingredient_sends_no_start():
     async def send_command(message, retries=3):
         sent.append(list(message))
         if message[2] == 0xA6:
+            device._armed_recipe_reads.add((message[4], message[5]))
             await device._handle_data(
                 None, recipe_answer(message[4], message[5], [0x30, 0x01])
             )
@@ -227,6 +277,7 @@ async def test_overlapping_reads_share_one_request():
     async def send_command(message, retries=3):
         sent.append(list(message))
         await release.wait()
+        device._armed_recipe_reads.add((message[4], message[5]))
         await device._handle_data(
             None, recipe_answer(message[4], message[5], EXTRAPRESSO)
         )
@@ -307,3 +358,118 @@ async def test_standard_recipe_does_not_read_the_machine():
 
     assert len(sent) == 1
     assert sent[0][2] == 0x83
+
+
+async def test_stale_reply_before_the_request_is_written_is_rejected():
+    """A late answer to a first read must not feed a second, queued read.
+
+    The first read times out. The second one waits for the BLE lock when
+    the old answer arrives, so nothing it asked for can have been answered.
+    """
+    device, client = make_connected(CONFIG)
+    await device.beverage_start("Custom 1")
+    assert [w[2] for w in client.writes] == [0xA6]
+
+    device.recipe_read_timeout = 0.2
+    await device._lock.acquire()
+    start = asyncio.ensure_future(device.beverage_start("Custom 1"))
+    await asyncio.sleep(0.01)
+    assert device._recipe_waiters
+    await device._handle_data(
+        None, recipe_answer(1, 230, [0x01, 0x00, 0x4F])
+    )
+    device._lock.release()
+    await asyncio.wait_for(start, 5)
+
+    # The second read went out, got only a status, and no START followed.
+    assert [w[2] for w in client.writes] == [0xA6, 0xA6]
+    assert device.cooking == BEVERAGE_NONE
+    assert device._recipe_waiters == {}
+    assert device._armed_recipe_reads == set()
+
+
+async def test_fresh_reply_wins_over_a_stale_one():
+    """The queued read still uses the answer to its own request."""
+    device, client = make_connected(
+        CONFIG, {0xA6: recipe_answer(1, 230, EXTRAPRESSO)}
+    )
+    device.recipe_read_timeout = 1
+    await device._lock.acquire()
+    start = asyncio.ensure_future(device.beverage_start("Custom 1"))
+    await asyncio.sleep(0.01)
+    await device._handle_data(
+        None, recipe_answer(1, 230, [0x01, 0x00, 0x4F])
+    )
+    device._lock.release()
+    await asyncio.wait_for(start, 5)
+
+    sent = b"".join(client.writes[1:])
+    assert sent[2] == 0x83
+    # 40 ml from the new answer, not 79 ml from the old one
+    assert sent[8:11] == bytes([0x01, 0x00, 0x28])
+    assert device.cooking == "Custom 1"
+
+
+# Metadata only, then coffee and milk both at zero.
+UNUSABLE = [[0x19, 0x01], [0x01, 0x00, 0x00, 0x09, 0x00, 0x00]]
+
+
+@pytest.mark.parametrize("body", UNUSABLE)
+async def test_supported_unusable_quantities_send_no_start(body):
+    device, client = make_connected(
+        CONFIG, {0xA6: recipe_answer(1, 230, body)}
+    )
+    await device.beverage_start("Custom 1")
+
+    assert [w[2] for w in client.writes] == [0xA6]
+    assert device.cooking == BEVERAGE_NONE
+
+
+@pytest.mark.parametrize("body", UNUSABLE)
+async def test_legacy_unusable_quantities_keep_the_fallback(body):
+    device, client = make_connected(
+        LEGACY_CONFIG, {0xA6: recipe_answer(1, 230, body)}
+    )
+    await device.beverage_start("Custom 1")
+
+    assert [w[2] for w in client.writes] == [0xA6, 0x83]
+    assert client.writes[1][:6] == bytes([0x0D, 0x0D, 0x83, 0xF0, 0xE6, 0x01])
+    assert device.cooking == "Custom 1"
+
+
+async def test_long_recipe_start_is_split_without_a_warning(caplog):
+    """25 bytes go out as 20 + 5 since #280: nothing to warn about."""
+    body = [0x00, 0x02, 0x01, 0x00, 0x4F, 0x02, 0x03, 0x04, 0x00,
+            0x09, 0x00, 0x52, 0x0B, 0x01, 0x1C, 0x02]
+    device, client = make_connected(
+        CONFIG, {0xA6: recipe_answer(1, 230, body)}
+    )
+    await device.beverage_start("Custom 1")
+
+    assert [len(w) for w in client.writes[1:]] == [20, 5]
+    assert device.cooking == "Custom 1"
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+async def test_cold_connection_is_bounded_by_the_read_deadline():
+    """Connecting counts in the deadline and ends in a skipped start."""
+    device, client = make_connected(CONFIG)
+
+    async def slow_connect():
+        await asyncio.sleep(10)
+
+    device._connect = slow_connect
+    await asyncio.wait_for(device.beverage_start("Custom 1"), 1)
+
+    assert client.writes == []
+    assert device.cooking == BEVERAGE_NONE
+    assert not device._lock.locked()
+
+
+async def test_manual_recipe_read_does_not_arm_a_later_one():
+    """A read sent by hand (Debug Input) leaves nothing armed behind."""
+    device, client = make_connected(CONFIG)
+    await device.common_command("0d 07 a6 f0 01 e6 00 00")
+
+    assert [w[2] for w in client.writes] == [0xA6]
+    assert device._armed_recipe_reads == set()

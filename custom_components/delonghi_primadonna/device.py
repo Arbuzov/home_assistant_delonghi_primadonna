@@ -320,8 +320,6 @@ NARROW_RECIPE_TAGS = frozenset({
 RECIPE_METADATA_TAGS = frozenset({0x18, 0x19, 0x1B})
 # Accessory tag, sent last by Coffee Link.
 RECIPE_ACCESSORY_TAG = 0x1C
-# A single BLE write longer than this is ignored by the machine (#280).
-MAX_SINGLE_WRITE = 20
 
 
 def _build_recipe_read_command(profile: int, recipe_id: int) -> list[int]:
@@ -359,6 +357,13 @@ def _parse_recipe_quantity(packet: bytes) -> tuple[int, int, list] | None:
         else:
             return None
     return profile, recipe_id, ingredients
+
+
+def _has_usable_quantity(ingredients: list) -> bool:
+    """Whether a recipe holds coffee, milk or hot water to dispense."""
+    return any(
+        tag in WIDE_RECIPE_TAGS and value > 0 for tag, value in ingredients
+    )
 
 
 def _build_recipe_start_command(recipe_id: int, ingredients: list,
@@ -449,11 +454,12 @@ class DelongiPrimadonna:
         self._response_event = None
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
-        # (profile, recipe id) -> ingredients read from the machine (0xa6)
-        self.recipe_quantities: dict[tuple[int, int], list] = {}
-        # One pending read per (profile, recipe): replies are matched to
-        # the read waiting for them, never to a later one.
+        # One pending read per (profile, recipe), shared by the callers
+        # that overlap.
         self._recipe_waiters: dict[tuple[int, int], asyncio.Future] = {}
+        # Pending reads whose request is being written. A reply that comes
+        # earlier answers an abandoned read and must not be used.
+        self._armed_recipe_reads: set[tuple[int, int]] = set()
         # Seconds a custom recipe start waits for the recipe read, request
         # included (a deadline reached before the read is sent counts too).
         self.recipe_read_timeout = 3.0
@@ -1019,13 +1025,14 @@ class DelongiPrimadonna:
             else:
                 profile, recipe_id, ingredients = recipe
                 key = (profile, recipe_id)
-                self.recipe_quantities[key] = ingredients
                 _LOGGER.debug(
                     "Recipe %d (profile %d): %s",
                     recipe_id, profile, ingredients,
                 )
             waiter = self._recipe_waiters.get(key)
-            if waiter is not None and not waiter.done():
+            if key not in self._armed_recipe_reads:
+                _LOGGER.debug("Ignoring a recipe answer nothing asked for")
+            elif waiter is not None and not waiter.done():
                 waiter.set_result(ingredients)
 
         if (
@@ -1209,8 +1216,8 @@ class DelongiPrimadonna:
                         # On this machine the zero-quantity start below
                         # cancels the drink: send nothing, leave `cooking`.
                         _LOGGER.warning(
-                            "Not starting %s: its recipe could not be read "
-                            "from the machine",
+                            "Not starting %s: no usable recipe could be "
+                            "read from the machine",
                             beverage,
                         )
                         return
@@ -1229,15 +1236,15 @@ class DelongiPrimadonna:
     ) -> list | None:
         """Read the ingredients a recipe has on the machine (0xa6).
 
-        The timeout covers sending the request too. Only a reply that
-        arrives while this read waits for it is used.
+        The timeout covers the whole read: waiting for the BLE lock,
+        connecting, sending the request and receiving the answer. Only a
+        reply that arrives once the request is being written is used.
         """
         profile = profile or self.active_profile_id or 1
         key = (profile, recipe_id & 0xFF)
         waiter = self._recipe_waiters.get(key)
         owner = waiter is None or waiter.done()
         if owner:
-            self.recipe_quantities.pop(key, None)
             waiter = asyncio.get_running_loop().create_future()
             self._recipe_waiters[key] = waiter
 
@@ -1255,6 +1262,7 @@ class DelongiPrimadonna:
         finally:
             if owner and self._recipe_waiters.get(key) is waiter:
                 del self._recipe_waiters[key]
+                self._armed_recipe_reads.discard(key)
 
     @property
     def recipe_reads_supported(self) -> bool:
@@ -1265,28 +1273,22 @@ class DelongiPrimadonna:
         """Build a start frame from the recipe stored on the machine.
 
         Return None when the read times out (before or after the request
-        is sent) or its answer cannot be parsed.
+        is sent), its answer cannot be parsed, or it holds no quantity to
+        dispense.
         """
         profile = self.active_profile_id or 1
         ingredients = await self.read_recipe_quantities(
             recipe_id, profile, timeout=self.recipe_read_timeout
         )
-        if not ingredients:
+        if not ingredients or not _has_usable_quantity(ingredients):
             if not self.recipe_reads_supported:
                 _LOGGER.warning(
-                    "No stored recipe read for recipe %d (profile %d), "
+                    "No usable stored recipe for recipe %d (profile %d), "
                     "starting it without quantities",
                     recipe_id, profile,
                 )
             return None
-        cmd = _build_recipe_start_command(recipe_id, ingredients, profile)
-        if len(cmd) > MAX_SINGLE_WRITE:
-            _LOGGER.warning(
-                "Start frame for recipe %d is %d bytes, longer than one "
-                "BLE write: the machine may ignore it (see #280)",
-                recipe_id, len(cmd),
-            )
-        return cmd
+        return _build_recipe_start_command(recipe_id, ingredients, profile)
 
     async def beverage_cancel(self) -> None:
         """Cancel beverage"""
@@ -1467,6 +1469,11 @@ class DelongiPrimadonna:
                     # the frame's length byte, so do the same.
                     data = bytearray(message_to_send)
                     step = MAX_WRITE_LENGTH
+                    recipe_key = tuple(message_to_send[4:6])
+                    if (message_to_send[2] == 0xA6
+                            and recipe_key in self._recipe_waiters):
+                        # From here on, a reply can be to this request.
+                        self._armed_recipe_reads.add(recipe_key)
                     try:
                         for start in range(0, len(data), step):
                             written += 1
