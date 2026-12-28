@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from binascii import crc_hqx, hexlify
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntFlag
@@ -219,6 +220,11 @@ class BeverageNotify:
         self.description = str(description)
 
 
+# Seconds the clock reply may trail the frame that ended the command wait
+# (measured 139-267 ms after the write).
+CLOCK_REPLY_TIMEOUT = 2
+
+
 class DeviceSwitches:
     """All binary switches for the device"""
 
@@ -363,7 +369,10 @@ class DelongiPrimadonna:
         self.sync_time = False
         self.is_dispensing = False
         self.dispensing_percentage = 0
-        self.last_time_sync = 0.0
+        # Monotonic time from which the next clock sync is due
+        self.next_time_sync = 0.0
+        self.is_awake = False
+        self._clock_reply = asyncio.Event()
         self._lock = asyncio.Lock()
         self._rx_buffer = bytearray()
         self._response_event = None
@@ -920,6 +929,8 @@ class DelongiPrimadonna:
                 )
         elif answer_id == 0x95:
             switches_received = self._handle_parameter_data(value)
+        elif answer_id == 0xE2:
+            self._clock_reply.set()
 
         if (
             self._response_event is not None
@@ -978,6 +989,9 @@ class DelongiPrimadonna:
         self.dispensing_percentage = (
             monitor_data.percentage if self.is_dispensing else 0
         )
+
+        # Neither in standby nor shutting down
+        self.is_awake = monitor_data.status not in (0, 2)
 
         # Nozzle state (only present in v2 / 0x75 packets)
         if monitor_data.nozzle_state != -1:
@@ -1179,12 +1193,41 @@ class DelongiPrimadonna:
             if self.active_profile_id is None:
                 self.active_profile_id = 1
 
-    async def set_time(self, dt: datetime) -> None:
-        """Set device clock from provided datetime."""
-        packet = BYTES_TIME_COMMAND.copy()
-        packet[4] = dt.hour & 0xFF
-        packet[5] = dt.minute & 0xFF
-        await self.send_command(packet)
+    async def set_time(
+        self, get_time: Callable[[], datetime | None]
+    ) -> bool | None:
+        """Set device clock to what get_time returns right before the write.
+
+        The command can wait for the lock for a while. get_time is asked
+        once it is its turn, and None withdraws the command.
+
+        Returns whether the machine answered the clock command, or None if
+        it was withdrawn. Any frame ends the wait in send_command, so a
+        status notification can get there first; the clock reply then has a
+        moment to follow.
+        """
+        def fill_in(packet) -> bool:
+            dt = get_time()
+            if dt is None:
+                return False
+            packet[4] = dt.hour & 0xFF
+            packet[5] = dt.minute & 0xFF
+            # A reply from before this write must not confirm it.
+            self._clock_reply.clear()
+            return True
+
+        answered = await self.send_command(
+            BYTES_TIME_COMMAND, before_write=fill_in
+        )
+        if not answered:
+            return answered
+        try:
+            await asyncio.wait_for(
+                self._clock_reply.wait(), timeout=CLOCK_REPLY_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            return False
+        return True
 
     def profile_name(self, profile_id: int | None) -> str | None:
         """Return the name for a profile id, or None if unknown."""
@@ -1228,17 +1271,27 @@ class DelongiPrimadonna:
         message = [int(x, 16) for x in command.split(' ')]
         await self.send_command(message)
 
-    async def send_command(self, message, retries=3) -> bool:
+    async def send_command(
+        self, message, retries=3, before_write=None
+    ) -> bool | None:
         """Serialize commands and report whether a reply arrived.
 
         Statistics match the requested range. A settings read needs the
         matching parameter. For other commands a reply can be an unrelated
         monitor frame and does not confirm that a change took effect.
+
+        before_write is called with the message under the lock, right
+        before each attempt to write it. It can still change the message,
+        or return False to withdraw it; the result is then None.
         """
         async with self._lock:
-            return await self._send_command_locked(message, retries)
+            return await self._send_command_locked(
+                message, retries, before_write
+            )
 
-    async def _send_command_locked(self, message, retries: int) -> bool:
+    async def _send_command_locked(
+        self, message, retries: int, before_write=None
+    ) -> bool | None:
         """Send a command while the caller holds the BLE lock."""
         message_to_send = copy.deepcopy(message)
         last_error = None
@@ -1246,6 +1299,8 @@ class DelongiPrimadonna:
             written = 0
             try:
                 await self._connect()
+                if before_write and not before_write(message_to_send):
+                    return None
                 crc = crc_hqx(bytearray(message_to_send[:-2]), 0x1D0F)
                 crc_bytes = crc.to_bytes(2, byteorder='big')
                 message_to_send[-2] = crc_bytes[0]
