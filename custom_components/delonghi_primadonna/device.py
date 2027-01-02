@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from binascii import crc_hqx, hexlify
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntFlag
@@ -54,6 +55,17 @@ STATUS_UPDATE_INTERVAL = 25
 STATUS_UPDATE_TIMEOUT = 20
 # Seconds between two settings switch reads (0x95 / parameter 0x3f).
 SWITCHES_UPDATE_INTERVAL = 30
+# While a beverage is being made the status is requested this often (s),
+# so its end is seen in seconds rather than at the next 30 s entity poll.
+FAST_STATUS_INTERVAL = 5
+# How long (s) to keep the fast status requests going after a beverage
+# start is sent. A start is not visible straight away: the machine grinds
+# or heats the milk first, which took up to 60 s on a Maestosa.
+FAST_STATUS_AFTER_START = 90
+# How long (s) to keep them going after the last frame that showed the
+# machine dispensing, so a pause between the milk and the coffee of one
+# beverage does not drop back to the slow poll.
+FAST_STATUS_AFTER_DISPENSING = 20
 
 
 class DeviceNotVisible(BleakError):
@@ -370,6 +382,9 @@ class DelongiPrimadonna:
         self._expected_statistics_start: int | None = None
         self._last_response: bytes | None = None
         self.statistics: dict[int, int | float] = {}
+        # Parameters received since the current statistics batch began.
+        # self.statistics also holds values from earlier batches.
+        self._batch_parameters: set[int] = set()
         self._last_stats_request = 0.0
         self._stats_lock = asyncio.Lock()
         self._switches_raw: int | None = None
@@ -383,6 +398,10 @@ class DelongiPrimadonna:
         self._statistics_task: asyncio.Task | None = None
         self._status_task: asyncio.Task | None = None
         self._last_status_request: float | None = None
+        self._fast_status_task: asyncio.Task | None = None
+        self._fast_status_until = 0.0
+        self._status_closed = False
+        self._listeners: list[Callable[[], None]] = []
         self._initialization_task: asyncio.Task | None = None
         machine = get_machine_model(self.product_code)
         self.model = (
@@ -490,11 +509,89 @@ class DelongiPrimadonna:
         ):
             return
 
-        self._last_status_request = time.monotonic()
-        self._status_task = self._hass.async_create_background_task(
-            self._run_status_update(),
-            "delonghi status update",
+        self._start_status_request()
+
+    def _start_status_request(self) -> asyncio.Task:
+        """Start a status request, or return the one already in flight.
+
+        The 30 s poll and the fast window share this one task, so they
+        never queue two requests on the BLE lock at once.
+        """
+        task = self._status_task
+        if task is None or task.done():
+            self._last_status_request = time.monotonic()
+            task = self._hass.async_create_background_task(
+                self._run_status_update(),
+                "delonghi status update",
+            )
+            self._status_task = task
+        return task
+
+    def add_listener(
+        self, update_callback: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Call ``update_callback`` whenever the machine sends new data.
+
+        Entities use this to write their state as soon as a status,
+        statistics or settings reply arrives, instead of waiting for
+        their own next poll. Returns a function that removes it again.
+        """
+        self._listeners.append(update_callback)
+
+        def remove_listener() -> None:
+            if update_callback in self._listeners:
+                self._listeners.remove(update_callback)
+
+        return remove_listener
+
+    def _notify_listeners(self) -> None:
+        """Tell every listener that the device state changed."""
+        for update_callback in list(self._listeners):
+            try:
+                update_callback()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Error in a device update listener")
+
+    def _request_fast_status(self, seconds: float) -> None:
+        """Request the status every FAST_STATUS_INTERVAL for ``seconds``.
+
+        Extends a window that is already running. Does nothing once
+        cancel_status_update has run, so a frame that lands during unload
+        cannot start polling again. Without a Home Assistant instance
+        (tests that build a bare device) there is nothing to run.
+        """
+        if self._status_closed:
+            return
+        self._fast_status_until = max(
+            self._fast_status_until, time.monotonic() + seconds
         )
+        task = self._fast_status_task
+        if (task is not None and not task.done()) or self._hass is None:
+            return
+        self._fast_status_task = self._hass.async_create_background_task(
+            self._run_fast_status(),
+            "delonghi fast status update",
+        )
+
+    async def _run_fast_status(self) -> None:
+        """Request the status often until the fast window runs out.
+
+        Requests start FAST_STATUS_INTERVAL apart, measured from the start
+        of the previous one, so the time a request takes does not stretch
+        the interval. A request that takes longer than the interval is
+        followed straight away by the next, never overlapped.
+        """
+        next_request = time.monotonic() + FAST_STATUS_INTERVAL
+        while True:
+            await asyncio.sleep(max(0.0, next_request - time.monotonic()))
+            if time.monotonic() >= self._fast_status_until:
+                return
+            # Counts as a poll (it sets _last_status_request), so the 30 s
+            # entity poll does not add one straight after it.
+            await self._start_status_request()
+            # Measured from the request's own start, which is before this
+            # loop woke up if a regular poll was already in flight.
+            next_request = self._last_status_request + FAST_STATUS_INTERVAL
 
     async def _run_status_update(self) -> None:
         """Run a managed status update."""
@@ -513,18 +610,24 @@ class DelongiPrimadonna:
             _LOGGER.exception("Status update failed")
 
     async def cancel_status_update(self) -> None:
-        """Cancel and wait for a pending status update."""
-        task = self._status_task
+        """Cancel and wait for pending status updates, fast ones too.
+
+        Called on unload. No fast status window opens after it.
+        """
+        self._status_closed = True
+        tasks = (self._status_task, self._fast_status_task)
         self._status_task = None
+        self._fast_status_task = None
+        self._fast_status_until = 0.0
 
-        if task is None or task.done():
-            return
-
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            if task is None or task.done():
+                continue
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     async def _run_statistics_update(self) -> None:
         """Run a managed statistics update."""
@@ -921,6 +1024,11 @@ class DelongiPrimadonna:
         elif answer_id == 0x95:
             switches_received = self._handle_parameter_data(value)
 
+        if answer_id in (0x70, 0x75, 0x95, 0xA4, 0xA9) or (
+            answer_id == 0xA2 and statistics_response_matches
+        ):
+            self._notify_listeners()
+
         if (
             self._response_event is not None
             and not self._response_event.is_set()
@@ -978,6 +1086,9 @@ class DelongiPrimadonna:
         self.dispensing_percentage = (
             monitor_data.percentage if self.is_dispensing else 0
         )
+        if self.is_dispensing:
+            # Also covers beverages started at the machine or in the app.
+            self._request_fast_status(FAST_STATUS_AFTER_DISPENSING)
 
         # Nozzle state (only present in v2 / 0x75 packets)
         if monitor_data.nozzle_state != -1:
@@ -1286,6 +1397,10 @@ class DelongiPrimadonna:
                                 CONTROLL_CHARACTERISTIC,
                                 data[start:start + step],
                             )
+                        if _is_beverage_start(message_to_send):
+                            self._request_fast_status(
+                                FAST_STATUS_AFTER_START
+                            )
                     except BaseException as error:
                         if (len(data) > step
                                 and not isinstance(
@@ -1352,7 +1467,9 @@ class DelongiPrimadonna:
                 await self._drop_client()
                 if written and _is_beverage_start(message_to_send):
                     # The machine may already have the whole frame, and a
-                    # beverage start is not safe to repeat
+                    # beverage start is not safe to repeat. If it does
+                    # pour, see it as quickly as after a clean write.
+                    self._request_fast_status(FAST_STATUS_AFTER_START)
                     _LOGGER.warning(
                         'Not retrying the %s command: a write failed '
                         'after sending began, so the machine may '
@@ -1398,6 +1515,7 @@ class DelongiPrimadonna:
         pid = (data[4] << 8) | data[5]
         val = int.from_bytes(data[6:10], byteorder='big')
         self.statistics[pid] = val
+        self._batch_parameters.add(pid)
         _LOGGER.debug(
             "Statistics Parser.Parsed (Implicit): ID %s = %s", pid, val
         )
@@ -1414,26 +1532,21 @@ class DelongiPrimadonna:
                 byteorder='big'
             )
             self.statistics[pid] = val
+            self._batch_parameters.add(pid)
             _LOGGER.debug(
                 "Statistics Parser.Parsed (Explicit): ID %s = %s", pid, val
             )
             current_offset += 6
-
-        # Calculate combined values for total coffee
-        if 3000 in self.statistics or 3077 in self.statistics:
-            total = self.statistics.get(3000, 0) + self.statistics.get(3077, 0)
-            self.statistics[-3077] = total
-
-        # Calculate combined values for total coffee with milk
-        if 3001 in self.statistics or 3003 in self.statistics:
-            total = self.statistics.get(3001, 0) + self.statistics.get(3003, 0)
-            self.statistics[-3003] = total
 
         # Convert water quantity to liters (divide by 2000).
         # Use float division to preserve precision.
         if 106 in self.statistics:
             water_ml = self.statistics.get(106, 0)
             self.statistics[10106] = round(water_ml / 2000.0, 2)
+
+        # Here rather than at the end of the batch, so a later request that
+        # times out does not hold back a total whose inputs are both in.
+        self._update_combined_totals()
 
     async def update_statistics(self) -> None:
         """Update statistics with throttling."""
@@ -1452,6 +1565,7 @@ class DelongiPrimadonna:
                 return
 
             self._last_stats_request = current_time
+            self._batch_parameters.clear()
             if self._in_standby:
                 self._stats_polled_in_standby = True
             # Start sparse statistics sequence at parameter 100
@@ -1482,7 +1596,36 @@ class DelongiPrimadonna:
             # Covers: 3077-3080 (3077 is combined with 3000 for total coffee)
             if not await self.get_statistics(3077, 4):
                 return
+            if 3077 not in self._batch_parameters:
+                # The reply started at a later address, so the machine has
+                # no 3077. (A timeout returned above and confirms nothing.)
+                self._update_combined_totals(has_3077=False)
+                self._notify_listeners()
             await asyncio.sleep(0.3)
+
+    def _update_combined_totals(self, has_3077: bool = True) -> None:
+        """Add up the totals whose inputs all arrived in this batch.
+
+        A reply may start later than the address requested, so an answered
+        request does not mean its first parameter was in the reply. When an
+        input is missing the previous total stays: counting it as zero
+        would publish a part-total, which a TOTAL_INCREASING sensor records
+        as a meter reset.
+
+        ``has_3077`` is False once the machine has shown that it has no
+        parameter 3077; its total coffee is then 3000 alone.
+        """
+        received = self._batch_parameters
+        if 3000 in received and (3077 in received or not has_3077):
+            total = self.statistics[3000]
+            if 3077 in received:
+                total += self.statistics[3077]
+            self.statistics[-3077] = total
+
+        if 3001 in received and 3003 in received:
+            self.statistics[-3003] = (
+                self.statistics[3001] + self.statistics[3003]
+            )
 
     async def get_statistics(self, start_index: int, count: int) -> bool:
         """Get statistics from the machine"""
